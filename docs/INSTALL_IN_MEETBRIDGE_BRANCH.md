@@ -1,8 +1,9 @@
 # Install into any MeetBridge branch
 
 This procedure moves a MeetBridge branch from local `file:` packages to the
-private, immutable `0.2.2` GitHub Packages release. Application imports and the
-current Web, Electron, and Mobile integration APIs remain unchanged.
+private, immutable GitHub Packages releases (`0.2.3` for Web/Electron and
+`0.2.2` for Mobile). Application imports and the current Web, Electron, and
+Mobile integration APIs remain unchanged.
 
 ## 1. Authenticate npm once
 
@@ -25,7 +26,7 @@ In the root `package.json`, replace the local dependency with this npm alias:
 ```json
 {
   "dependencies": {
-    "@meetbridge/noise-filter-web": "npm:@raketalabs/meetbridge-noise-filter-web@0.2.2"
+    "@meetbridge/noise-filter-web": "npm:@raketalabs/meetbridge-noise-filter-web@0.2.3"
   }
 }
 ```
@@ -52,7 +53,7 @@ In `MeetBridgeDesktopApp/package.json`, use the same alias:
 ```json
 {
   "dependencies": {
-    "@meetbridge/noise-filter-web": "npm:@raketalabs/meetbridge-noise-filter-web@0.2.2"
+    "@meetbridge/noise-filter-web": "npm:@raketalabs/meetbridge-noise-filter-web@0.2.3"
   }
 }
 ```
@@ -112,19 +113,20 @@ import {
 } from '@meetbridge/noise-filter-web'
 ```
 
-The default processor is the low-latency profile:
+The default processor is the balanced-latency profile:
 
 ```ts
 new DeepFilterProcessor({
   enabled: true,
   suppressionLevel: 70,
-  latencyMode: 'low',
+  latencyMode: 'balanced',
 })
 ```
 
-Use `balanced` only if rate-limited telemetry shows sustained underruns on a
-device. Do not enable browser/platform noise suppression or voice isolation at
-the same time as DeepFilterNet3; retain echo cancellation and auto gain.
+Use `low` only when minimal delay is required on fast hardware (it escalates
+boundedly up to 4 hops if late frames persist). Do not enable browser/platform
+noise suppression or voice isolation at the same time as DeepFilterNet3; retain
+echo cancellation and auto gain.
 
 Mobile continues importing from
 `@meetbridge/noise-filter-react-native` and acquiring its global capture lease
@@ -149,9 +151,9 @@ that processed track, not from a second raw `getUserMedia` capture.
 
 ## 7. Rollback and upgrades
 
-Rollback is an exact dependency change; replace `0.2.2` in the npm alias with a
-previous published version and reinstall. Never use an unpinned `latest` range
-for meeting audio.
+Rollback is an exact dependency change; replace `0.2.3` (or `0.2.2` on Mobile)
+in the npm alias with a previous published version and reinstall. Never use an
+unpinned `latest` range for meeting audio.
 
 To upgrade later, update the version in all three application package files,
 refresh the lockfiles, stage Web/Desktop assets again, and regenerate Mobile's

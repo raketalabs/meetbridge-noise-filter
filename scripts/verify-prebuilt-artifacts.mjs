@@ -6,8 +6,9 @@ const root = resolve(new URL('..', import.meta.url).pathname)
 const manifestPath = join(root, 'artifacts/manifest.json')
 if (!existsSync(manifestPath)) throw new Error('Missing artifacts/manifest.json')
 
+const rootPackage = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-if (manifest.release !== '0.2.0' || manifest.tract !== '0.23.3') {
+if (manifest.release !== rootPackage.version || manifest.tract !== '0.23.3') {
   throw new Error(`Unexpected artifact release metadata: ${manifest.release} / tract ${manifest.tract}`)
 }
 

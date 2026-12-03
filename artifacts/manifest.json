@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "release": "0.2.1",
+  "release": "0.2.3",
   "deepFilterNet": "3",
   "tract": "0.23.3",
   "files": {
@@ -57,20 +57,20 @@
       "sha256": "24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e"
     },
     "artifacts/wasm/deep_filter.d.ts": {
-      "bytes": 3105,
-      "sha256": "ff8bbae5c7e47924885ad603156ac474eeee93d9edfe3099160c2692c8623d37"
+      "bytes": 3697,
+      "sha256": "e873df422d6414cdccce4172ebc5da79bca54a695f4267ba8659b0bb72bb3deb"
     },
     "artifacts/wasm/deep_filter.js": {
-      "bytes": 9081,
-      "sha256": "524d4042631ad927bc94432e000db3c84c2c393bbe0039a1eaca24c2beec199a"
+      "bytes": 10033,
+      "sha256": "f5c76c7f90b33fb51664bc11ece2502bba9068e1799f1288dd16b234076161c7"
     },
     "artifacts/wasm/deep_filter_bg.wasm": {
-      "bytes": 16409034,
-      "sha256": "82bc6ad5e1fd214ea3add96392fcb1d67428e3f067a8445d6eea3b6862721179"
+      "bytes": 16417241,
+      "sha256": "ad83362b92c0e3c356f88b50fab3add7a211f9f7af57658578f6eff2dd1e5ee0"
     },
     "artifacts/wasm/deep_filter_bg.wasm.d.ts": {
-      "bytes": 797,
-      "sha256": "9acfc8fc9f09ac2dc0e0f9374bad2ff4eb6b70f9fe08fdf414769ead07fe6fae"
+      "bytes": 933,
+      "sha256": "b6ef88268bf20c1e6b23544efcb217f6e23d9c104c339bb8e3b1c022fa8c0f4a"
     },
     "artifacts/wasm/package.json": {
       "bytes": 501,
@@ -137,12 +137,12 @@
       "sha256": "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"
     },
     "packages/noise-filter-web/dist/assets/deep_filter.js": {
-      "bytes": 9081,
-      "sha256": "524d4042631ad927bc94432e000db3c84c2c393bbe0039a1eaca24c2beec199a"
+      "bytes": 10033,
+      "sha256": "f5c76c7f90b33fb51664bc11ece2502bba9068e1799f1288dd16b234076161c7"
     },
     "packages/noise-filter-web/dist/assets/deep_filter_bg.wasm": {
-      "bytes": 16409034,
-      "sha256": "82bc6ad5e1fd214ea3add96392fcb1d67428e3f067a8445d6eea3b6862721179"
+      "bytes": 16417241,
+      "sha256": "ad83362b92c0e3c356f88b50fab3add7a211f9f7af57658578f6eff2dd1e5ee0"
     }
   }
 }

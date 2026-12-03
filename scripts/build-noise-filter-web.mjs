@@ -32,7 +32,7 @@ await Promise.all([
     format: 'esm',
     platform: 'browser',
     target: ['es2022'],
-    sourcemap: true,
+    sourcemap: false,
   }),
   build({
     entryPoints: [resolve(packageDir, 'src/index.ts')],
@@ -41,7 +41,7 @@ await Promise.all([
     format: 'cjs',
     platform: 'browser',
     target: ['es2022'],
-    sourcemap: true,
+    sourcemap: false,
   }),
 ])
 

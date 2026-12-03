@@ -35,6 +35,14 @@ export function df_create(model_bytes, atten_lim) {
 }
 
 /**
+ * Free a DeepFilterNet Model created via `df_create`.
+ * @param {number} st
+ */
+export function df_free(st) {
+    wasm.df_free(st);
+}
+
+/**
  * Get DeepFilterNet frame size in samples.
  * @param {number} st
  * @returns {number}
@@ -66,6 +74,26 @@ export function df_process_frame(st, input) {
 }
 
 /**
+ * Processes a chunk of samples in-place without allocating a new JS Float32Array.
+ *
+ * Args:
+ *     - st: Created via df_create()
+ *     - frame: Input/output buffer of length df_get_frame_length()
+ *
+ * Returns:
+ *     - Local SNR of the current frame.
+ * @param {number} st
+ * @param {Float32Array} frame
+ * @returns {number}
+ */
+export function df_process_frame_in_place(st, frame) {
+    var ptr0 = passArrayF32ToWasm0(frame, wasm.__wbindgen_malloc_command_export);
+    var len0 = WASM_VECTOR_LEN;
+    const ret = wasm.df_process_frame_in_place(st, ptr0, len0, frame);
+    return ret;
+}
+
+/**
  * Set DeepFilterNet attenuation limit.
  *
  * Args:
@@ -91,6 +119,9 @@ export function df_set_post_filter_beta(st, beta) {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg___wbindgen_copy_to_typed_array_4db0cbe2cc60dbee: function(arg0, arg1, arg2) {
+            new Uint8Array(arg2.buffer, arg2.byteOffset, arg2.byteLength).set(getArrayU8FromWasm0(arg0, arg1));
+        },
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },

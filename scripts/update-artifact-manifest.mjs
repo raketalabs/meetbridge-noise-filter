@@ -37,9 +37,10 @@ function collect(input) {
 
 for (const directory of roots) collect(directory)
 
+const rootPackage = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const manifest = {
   schemaVersion: 1,
-  release: '0.2.0',
+  release: rootPackage.version,
   deepFilterNet: '3',
   tract: '0.23.3',
   files: Object.fromEntries(files.sort().map(path => {

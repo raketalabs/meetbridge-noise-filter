@@ -22,12 +22,6 @@ export interface DeepFilterRuntimeOptions {
   onEvent?: (event: DeepFilterRuntimeEvent) => void
 }
 
-export type DeepFilterRuntimeEvent =
-  | { type: 'ready' }
-  | { type: 'error', error: Error }
-  | { type: 'overload', avgFrameTimeMs: number }
-  | ({ type: 'stats' } & DeepFilterRuntimeStats)
-
 export interface DeepFilterRuntimeStats {
   processedFrames: number
   lateFrames: number
@@ -37,19 +31,26 @@ export interface DeepFilterRuntimeStats {
   maxQueueDepth: number
   avgFrameTimeMs: number
   p95FrameTimeMs: number
+  transportHops?: number
 }
+
+export type DeepFilterRuntimeEvent =
+  | { type: 'ready' }
+  | { type: 'error', error: Error }
+  | { type: 'overload', avgFrameTimeMs: number, permanent?: boolean }
+  | ({ type: 'stats' } & DeepFilterRuntimeStats)
 
 interface RuntimeController {
   setEnabled(enabled: boolean): void
   setSuppressionLevel(level: number): void
-  waitUntilPrimed(): Promise<void>
+  waitUntilPrimed(timeoutMs?: number): Promise<void>
   destroy(): void
 }
 
 const PROCESSOR_NAME = 'meetbridge-deepfilternet3'
 const DEFAULT_ASSET_BASE_URL = '/deepfilternet/'
 const DEFAULT_SUPPRESSION_LEVEL = 70
-const DEFAULT_LATENCY_MODE: DeepFilterLatencyMode = 'low'
+const DEFAULT_LATENCY_MODE: DeepFilterLatencyMode = 'balanced'
 const LOG_PREFIX = '[MeetBridge DeepFilterNet3]'
 const workletModules = new WeakMap<AudioContext, Promise<void>>()
 const controllers = new WeakMap<AudioWorkletNode, RuntimeController>()
@@ -67,14 +68,14 @@ function clampLevel(value: number | undefined) {
 }
 
 export function resolveDeepFilterLatencyMode(value: unknown): DeepFilterLatencyMode {
-  if (value === 'balanced' || value === 'resilient') return value
+  if (value === 'low' || value === 'balanced' || value === 'resilient') return value
   return DEFAULT_LATENCY_MODE
 }
 
 export function deepFilterTransportHops(mode: DeepFilterLatencyMode) {
   if (mode === 'resilient') return 4
-  if (mode === 'balanced') return 3
-  return 2
+  if (mode === 'low') return 2
+  return 3
 }
 
 function resolveAssetUrl(file: string, assetBaseUrl?: string) {
@@ -181,7 +182,9 @@ export async function preflightDeepFilterRuntime(assetBaseUrl?: string) {
 function workletBootstrap() {
   class MeetBridgeDeepFilterWorklet extends AudioWorkletProcessor {
     sourceHop: number
+    resampleDelaySamples = 0
     primeHops = 3
+    maxPrimeHops = 4
     // The committed DF3 model has one STFT hop plus two configured lookahead
     // hops. A result returned for capture sequence N therefore represents the
     // audio from sequence N - 3.
@@ -195,7 +198,7 @@ function workletBootstrap() {
 
     rawFrames: Float32Array[]
     rawSequences: Int32Array
-    rawSlotCount = 8
+    rawSlotCount = 12
     captureOffset = 0
     captureSequence = 0
 
@@ -204,7 +207,7 @@ function workletBootstrap() {
     freeSlotCount: number
     frameMessages: Array<Record<string, any>>
     frameTransfers: Array<ArrayBuffer[]>
-    slotCount = 8
+    slotCount = 10
     inFlight = 0
 
     resultFrames: Array<Float32Array | null>
@@ -212,7 +215,7 @@ function workletBootstrap() {
     resultFiltered: Uint8Array
     resultQueued: Uint8Array
     resultCaptureSlots: Int16Array
-    resultSlotCount = 5
+    resultSlotCount = 8
     queueDepth = 0
     maxQueueDepth = 0
 
@@ -222,6 +225,7 @@ function workletBootstrap() {
     playbackOffset = 0
     playbackResultIndex = -1
     playbackRawIndex = -1
+    playbackPrevRawIndex = -1
     playbackHasFiltered = false
     playbackModeFiltered = false
 
@@ -232,6 +236,18 @@ function workletBootstrap() {
     transitionCorrection = 0
     fallbackHoldRemaining = 0
     lastOutput = 0
+
+    // Bounded adaptive transport buffer escalation (strictly capped at
+    // maxPrimeHops = 4 / 70 ms total) prevents sustained underrun flutter when
+    // low-mode quantum alignment leaves too little headroom on a client.
+    adaptWindowHops = 0
+    adaptMissedHops = 0
+    adaptCooldownHops = 0
+    pendingBufferExpand = false
+    bufferHoldActive = false
+    bufferHoldStart = 0
+    bufferHoldTarget = 0
+    bufferExpandMessage = { type: 'latency-adapted', transportHops: 3 }
 
     lateFrames = 0
     droppedFrames = 0
@@ -246,15 +262,21 @@ function workletBootstrap() {
         enabled?: boolean
         latencyMode?: DeepFilterLatencyMode
       } | undefined
-      const latencyMode = config?.latencyMode === 'balanced' || config?.latencyMode === 'resilient'
+      const latencyMode = config?.latencyMode === 'low' || config?.latencyMode === 'resilient'
         ? config.latencyMode
-        : 'low'
-      this.primeHops = latencyMode === 'resilient' ? 4 : latencyMode === 'balanced' ? 3 : 2
-      this.maxBacklog = this.primeHops
+        : 'balanced'
+      this.primeHops = latencyMode === 'resilient' ? 4 : latencyMode === 'low' ? 2 : 3
+      this.maxBacklog = Math.max(3, this.primeHops)
       this.fallbackHoldHops = latencyMode === 'resilient' ? 3 : 2
-      this.rawSlotCount = Math.max(8, this.primeHops + this.coreDelayHops + 2)
-      this.resultSlotCount = this.maxBacklog + 3
+      this.rawSlotCount = 12
+      this.slotCount = 10
+      this.resultSlotCount = 8
       this.sourceHop = Math.max(1, Math.round(sampleRate / 100))
+      // Match the symmetric 24-tap (halfTaps = 12) streaming resampler group
+      // delay in the Worker when the AudioContext is not running at 48 kHz.
+      this.resampleDelaySamples = this.sourceHop === 480
+        ? 0
+        : Math.min(this.sourceHop - 1, Math.max(0, Math.round(12 + 12 * this.sourceHop / 480)))
       this.crossfadeSamples = this.sourceHop
       this.enabled = config?.enabled !== false
 
@@ -310,6 +332,7 @@ function workletBootstrap() {
         underruns: 0,
         queueDepth: 0,
         maxQueueDepth: 0,
+        transportHops: this.primeHops,
       }
 
       this.port.onmessage = (event: MessageEvent) => {
@@ -363,6 +386,17 @@ function workletBootstrap() {
       this.releaseCaptureSlot(slotId)
     }
 
+    readRawSample(offset: number) {
+      const rawIndex = this.playbackRawIndex
+      if (rawIndex < 0) return this.lastOutput
+      if (this.resampleDelaySamples === 0) return this.rawFrames[rawIndex][offset]
+      const shifted = offset - this.resampleDelaySamples
+      if (shifted >= 0) return this.rawFrames[rawIndex][shifted]
+      const prevRawIndex = this.playbackPrevRawIndex
+      if (prevRawIndex < 0) return 0
+      return this.rawFrames[prevRawIndex][this.sourceHop + shifted]
+    }
+
     handleWorkerMessage(event: MessageEvent) {
       const data = event.data as Record<string, any> | undefined
       if (!data || data.type !== 'result' || !data.samples) return
@@ -382,7 +416,7 @@ function workletBootstrap() {
 
       const playbackAlreadyStarted = this.playbackStarted
         && (sequence < this.playbackSequence
-          || (sequence === this.playbackSequence && this.playbackOffset > 0))
+          || (!this.bufferHoldActive && sequence === this.playbackSequence && this.playbackOffset > 0))
       if (playbackAlreadyStarted) {
         this.lateFrames += 1
         this.releaseCaptureSlot(slotId)
@@ -473,6 +507,29 @@ function workletBootstrap() {
         this.playbackRawIndex = -1
         this.underruns += 1
       }
+      const prevRawSequence = rawSequence - 1
+      this.playbackPrevRawIndex = prevRawSequence >= 0 ? prevRawSequence % this.rawSlotCount : -1
+      if (prevRawSequence >= 0 && this.rawSequences[this.playbackPrevRawIndex] !== prevRawSequence) {
+        this.playbackPrevRawIndex = -1
+      }
+
+      if (this.pendingBufferExpand && this.primeHops < this.maxPrimeHops) {
+        this.pendingBufferExpand = false
+        this.primeHops += 1
+        this.maxBacklog = Math.max(3, this.primeHops)
+        this.bufferHoldActive = true
+        this.bufferHoldStart = this.lastOutput
+        this.bufferHoldTarget = this.playbackRawIndex >= 0 ? this.readRawSample(0) : 0
+        this.playbackResultIndex = -1
+        this.playbackHasFiltered = false
+        this.playbackModeFiltered = false
+        this.transitionActive = false
+        this.transitionCorrection = 0
+        this.fallbackHoldRemaining = 1
+        this.bufferExpandMessage.transportHops = this.primeHops
+        this.port.postMessage(this.bufferExpandMessage)
+        return
+      }
 
       const resultIndex = this.playbackSequence % this.resultSlotCount
       const hasResult = this.resultSequences[resultIndex] === this.playbackSequence
@@ -484,10 +541,26 @@ function workletBootstrap() {
       this.playbackHasFiltered = hasResult && this.resultFiltered[resultIndex] === 1
       if (this.enabled && !hasResult) this.underruns += 1
 
+      if (this.adaptCooldownHops > 0) {
+        this.adaptCooldownHops -= 1
+      } else if (this.primeHops < this.maxPrimeHops) {
+        this.adaptWindowHops += 1
+        if (this.enabled && !hasResult) this.adaptMissedHops += 1
+        if (this.adaptMissedHops >= 4) {
+          this.pendingBufferExpand = true
+          this.adaptWindowHops = 0
+          this.adaptMissedHops = 0
+          this.adaptCooldownHops = 100
+        } else if (this.adaptWindowHops >= 200) {
+          this.adaptWindowHops = 0
+          this.adaptMissedHops = 0
+        }
+      }
+
       if (this.enabled && !this.playbackHasFiltered) {
         // A single missed hop must not create a raw/filtered/raw flutter. Stay
-        // on the aligned raw timeline until three consecutive filtered hops
-        // have arrived, then make one smooth transition back.
+        // on the aligned raw timeline until consecutive filtered hops arrive,
+        // then make one smooth transition back.
         this.fallbackHoldRemaining = this.fallbackHoldHops
       } else if (this.fallbackHoldRemaining > 0) {
         this.fallbackHoldRemaining -= 1
@@ -500,11 +573,10 @@ function workletBootstrap() {
         this.transitionActive = true
         this.transitionToFiltered = targetFiltered
         this.transitionOffset = 0
-        if (targetFiltered) {
+        if (targetFiltered || this.playbackHasFiltered) {
           this.transitionCorrection = 0
         } else {
-          const rawFrame = this.playbackRawIndex >= 0 ? this.rawFrames[this.playbackRawIndex] : null
-          const rawStart = rawFrame ? rawFrame[0] : this.lastOutput
+          const rawStart = this.readRawSample(0)
           this.transitionCorrection = this.lastOutput - rawStart
         }
       }
@@ -519,8 +591,24 @@ function workletBootstrap() {
     }
 
     renderPlaybackSample() {
-      const rawFrame = this.playbackRawIndex >= 0 ? this.rawFrames[this.playbackRawIndex] : null
-      const raw = rawFrame ? rawFrame[this.playbackOffset] : this.lastOutput
+      if (this.bufferHoldActive) {
+        const mix = this.fadeCurve[this.playbackOffset]
+        let next = this.bufferHoldStart * (1 - mix) + this.bufferHoldTarget * mix
+        if (!Number.isFinite(next)) next = 0
+        else if (next > 1) next = 1
+        else if (next < -1) next = -1
+        this.lastOutput = next
+        this.playbackOffset += 1
+        if (this.playbackOffset >= this.sourceHop) {
+          this.bufferHoldActive = false
+          this.playbackOffset = 0
+          // Intentionally keep playbackSequence unchanged so capture advances
+          // one hop ahead, expanding the bounded transport budget by +10 ms.
+        }
+        return next
+      }
+
+      const raw = this.readRawSample(this.playbackOffset)
       const filteredFrame = this.playbackResultIndex >= 0 ? this.resultFrames[this.playbackResultIndex] : null
       const filtered = filteredFrame && this.playbackHasFiltered
         ? filteredFrame[this.playbackOffset]
@@ -531,10 +619,13 @@ function workletBootstrap() {
         const mix = this.fadeCurve[this.transitionOffset]
         if (this.transitionToFiltered && this.playbackHasFiltered) {
           next = raw * (1 - mix) + filtered * mix
+        } else if (!this.transitionToFiltered && this.playbackHasFiltered) {
+          // Crossfade aligned clean audio back to raw when a filtered frame is
+          // available (e.g. disable, level zero, or overload handoff).
+          next = filtered * (1 - mix) + raw * mix
         } else {
           // Preserve the current raw waveform and decay only the boundary
-          // offset. Unlike recursive blending, this does not smear consonants
-          // or flatten the speech waveform during a fallback transition.
+          // offset when no filtered frame arrived for this hop.
           next = raw + this.transitionCorrection * (1 - mix)
         }
         this.transitionOffset += 1
@@ -544,6 +635,10 @@ function workletBootstrap() {
           this.transitionCorrection = 0
         }
       }
+
+      if (!Number.isFinite(next)) next = 0
+      else if (next > 1) next = 1
+      else if (next < -1) next = -1
 
       this.lastOutput = next
       this.playbackOffset += 1
@@ -566,6 +661,7 @@ function workletBootstrap() {
       message.underruns = this.underruns
       message.queueDepth = this.inFlight + this.queueDepth
       message.maxQueueDepth = this.maxQueueDepth
+      message.transportHops = this.primeHops
       this.port.postMessage(message)
     }
 
@@ -604,14 +700,33 @@ function workerBootstrap() {
   const workerScope = self as typeof self & {
     __meetbridgeImport: (url: string) => Promise<Record<string, any>>
   }
+  const RESAMPLE_HALF_TAPS = 12
+  const RESAMPLE_TAPS = RESAMPLE_HALF_TAPS * 2
+  const OVERLOAD_COOLDOWN_FRAMES = [150, 400, 1000]
+  const MAX_OVERLOAD_RETRIES = OVERLOAD_COOLDOWN_FRAMES.length
+
+  interface StreamingResampler {
+    inLen: number
+    outLen: number
+    starts: Int32Array
+    weights: Float32Array
+    history: Float32Array
+  }
+
   let state: number | null = null
   let bindings: Record<string, any> | null = null
   let dataPort: MessagePort | null = null
   let requestedEnabled = true
   let suppressionLevel = 70
+  let appliedSuppressionLevel = 70
   let autoBypassed = false
+  let permanentlyBypassed = false
   let autoBypassFrames = 0
+  let autoBypassCooldownFrames = OVERLOAD_COOLDOWN_FRAMES[0]
+  let overloadCount = 0
+  let stableFilteredFrames = 0
   let recoveryWarmupFrames = 0
+  let wasFiltering = false
   const modelInput = new Float32Array(480)
   let consecutiveProcessedFrames = 3
   let postFilterEnabled = true
@@ -633,6 +748,7 @@ function workerBootstrap() {
   let lastSequence = -1
   let errorReported = false
   const processingHistogram = new Uint32Array(40)
+  const resamplers = new Map<string, StreamingResampler>()
 
   function resetOverloadGuard() {
     guardFrameCount = 0
@@ -642,7 +758,11 @@ function workerBootstrap() {
   }
 
   function toAttenuation(level: number) {
-    return -Math.max(0, Math.min(100, Number(level) || 0)) * 0.8
+    // Perceptual curve mapping 0..100 onto 0..36 dB so the default setting
+    // (70 -> ~21.4 dB) strongly reduces background noise while keeping a
+    // natural dry floor that prevents swallowing soft consonants and tails.
+    const normalized = Math.max(0, Math.min(100, Number(level) || 0)) / 100
+    return 18 * normalized + 18 * normalized * normalized
   }
 
   function resetOutputQuality(clearReference = false) {
@@ -650,6 +770,12 @@ function workerBootstrap() {
     postFilterGain = 1
     pauseSuppressionGain = 1
     if (clearReference) rawPowerSequences.fill(-1)
+  }
+
+  function resetResamplers() {
+    for (const resampler of resamplers.values()) {
+      resampler.history.fill(0)
+    }
   }
 
   function rememberRawPower(input: Float32Array, sequence: number) {
@@ -683,7 +809,16 @@ function workerBootstrap() {
     const suppressionDb = rawDb - outputDb
     const quietResidual = suppressionDb >= 12 && outputDb <= -50 && peakDb <= -38
     if (!quietResidual) {
-      // Give every potential speech onset its complete hop at unity gain.
+      const currentGain = postFilterGain * pauseSuppressionGain
+      if (currentGain < 0.999) {
+        // Ramp smoothly back to unity over 2 ms (96 samples) to avoid a
+        // 1-sample gain step at speech onsets while keeping the hop intact.
+        const rampSamples = Math.min(96, output.length)
+        for (let index = 0; index < rampSamples; index += 1) {
+          const progress = (index + 1) / rampSamples
+          output[index] *= currentGain + (1 - currentGain) * progress
+        }
+      }
       resetOutputQuality()
       return
     }
@@ -716,40 +851,39 @@ function workerBootstrap() {
     return Math.sin(piValue) / piValue
   }
 
-  const resamplePlans = new Map<string, { indices: Int32Array, weights: Float32Array }>()
-
-  function getResamplePlan(inputLength: number, outputLength: number) {
-    const key = inputLength + ':' + outputLength
-    const existing = resamplePlans.get(key)
+  function getStreamingResampler(inLen: number, outLen: number): StreamingResampler {
+    const key = inLen + ':' + outLen
+    const existing = resamplers.get(key)
     if (existing) return existing
-    const ratio = inputLength / outputLength
-    const cutoff = Math.min(1, outputLength / inputLength)
-    const halfTaps = 16
-    const taps = halfTaps * 2
-    const indices = new Int32Array(outputLength * taps)
-    const weights = new Float32Array(outputLength * taps)
-    for (let outputIndex = 0; outputIndex < outputLength; outputIndex += 1) {
-      const center = (outputIndex + 0.5) * ratio - 0.5
-      const left = Math.floor(center) - halfTaps + 1
+    const ratio = inLen / outLen
+    const cutoff = Math.min(1, outLen / inLen) * 0.95
+    const starts = new Int32Array(outLen)
+    const weights = new Float32Array(outLen * RESAMPLE_TAPS)
+    const history = new Float32Array(inLen + RESAMPLE_TAPS)
+    for (let outIdx = 0; outIdx < outLen; outIdx += 1) {
+      const center = RESAMPLE_HALF_TAPS + (outIdx + 0.5) * ratio - 0.5
+      const left = Math.max(0, Math.min(inLen, Math.floor(center) - RESAMPLE_HALF_TAPS + 1))
+      starts[outIdx] = left
       let weightSum = 0
-      const offset = outputIndex * taps
-      for (let tap = 0; tap < taps; tap += 1) {
+      const offset = outIdx * RESAMPLE_TAPS
+      for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) {
         const sourceIndex = left + tap
-        if (sourceIndex < 0 || sourceIndex >= inputLength) continue
         const distance = sourceIndex - center
-        const windowWeight = 0.5 + 0.5 * Math.cos(Math.PI * distance / halfTaps)
+        const normDist = distance / RESAMPLE_HALF_TAPS
+        const windowWeight = Math.abs(normDist) >= 1
+          ? 0
+          : 0.42 + 0.5 * Math.cos(Math.PI * normDist) + 0.08 * Math.cos(2 * Math.PI * normDist)
         const weight = cutoff * sinc(distance * cutoff) * windowWeight
-        indices[offset + tap] = sourceIndex
         weights[offset + tap] = weight
         weightSum += weight
       }
       if (weightSum) {
-        for (let tap = 0; tap < taps; tap += 1) weights[offset + tap] /= weightSum
+        for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) weights[offset + tap] /= weightSum
       }
     }
-    const plan = { indices, weights }
-    resamplePlans.set(key, plan)
-    return plan
+    const resampler: StreamingResampler = { inLen, outLen, starts, weights, history }
+    resamplers.set(key, resampler)
+    return resampler
   }
 
   function resampleInto(input: Float32Array, output: Float32Array) {
@@ -757,16 +891,20 @@ function workerBootstrap() {
       output.set(input)
       return
     }
-    // Each worker has a fixed capture rate. Cache its two coefficient tables
-    // instead of evaluating thousands of sin/cos functions every 10 ms.
-    const { indices, weights } = getResamplePlan(input.length, output.length)
-    for (let outputIndex = 0; outputIndex < output.length; outputIndex += 1) {
-      const offset = outputIndex * 32
+    // Stateful Blackman-windowed sinc resampler: keeps 2*halfTaps of seamless
+    // overlap across 10 ms frame boundaries so every output sample uses the
+    // full symmetric kernel without edge truncation or 100 Hz discontinuities.
+    const { inLen, outLen, starts, weights, history } = getStreamingResampler(input.length, output.length)
+    history.copyWithin(0, inLen, inLen + RESAMPLE_TAPS)
+    history.set(input, RESAMPLE_TAPS)
+    for (let outIdx = 0; outIdx < outLen; outIdx += 1) {
+      const start = starts[outIdx]
+      const offset = outIdx * RESAMPLE_TAPS
       let sum = 0
-      for (let tap = 0; tap < 32; tap += 1) {
-        sum += input[indices[offset + tap]] * weights[offset + tap]
+      for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) {
+        sum += history[start + tap] * weights[offset + tap]
       }
-      output[outputIndex] = sum
+      output[outIdx] = sum
     }
   }
 
@@ -850,12 +988,26 @@ function workerBootstrap() {
     return bytes
   }
 
+  function runCoreInference(frame: Float32Array) {
+    if (typeof bindings?.df_process_frame_in_place === 'function') {
+      bindings.df_process_frame_in_place(state, frame)
+      return frame
+    }
+    const processed = bindings!.df_process_frame(state, frame) as Float32Array
+    frame.set(processed)
+    return frame
+  }
+
   async function initialise(config: Record<string, any>) {
     requestedEnabled = config.enabled !== false
     postFilterEnabled = config.postFilter !== false
     pauseSuppressionEnabled = config.pauseSuppression !== false
     resetOutputQuality(true)
     resetOverloadGuard()
+    overloadCount = 0
+    stableFilteredFrames = 0
+    permanentlyBypassed = false
+    wasFiltering = false
     phase = 'loading-assets'
     const [loadedBindings, wasmBytes, model] = await Promise.all([
       workerScope.__meetbridgeImport(config.moduleUrl),
@@ -872,7 +1024,8 @@ function workerBootstrap() {
     suppressionLevel = Number.isFinite(configuredLevel)
       ? Math.max(0, Math.min(100, configuredLevel))
       : 70
-    state = bindings?.df_create(model, toAttenuation(suppressionLevel))
+    appliedSuppressionLevel = suppressionLevel > 0 ? suppressionLevel : 70
+    state = bindings?.df_create(model, toAttenuation(appliedSuppressionLevel))
     if (!state) throw new Error('DeepFilterNet3 state could not initialise')
     if (bindings.df_get_frame_length(state) !== 480) {
       throw new Error('DeepFilterNet3 requires a 480-sample core hop')
@@ -880,11 +1033,14 @@ function workerBootstrap() {
     phase = 'warming-model'
     // Pay cold inference and resampler setup costs before capture publication.
     // Silent warmup preserves the three-hop alignment of the fresh stream.
-    for (let index = 0; index < 3; index += 1) bindings.df_process_frame(state, modelInput)
+    for (let index = 0; index < 3; index += 1) {
+      modelInput.fill(0)
+      runCoreInference(modelInput)
+    }
     const sourceHop = Math.round(Number(config.sampleRate) / 100)
     if (Number.isFinite(sourceHop) && sourceHop > 0 && sourceHop !== 480) {
-      getResamplePlan(sourceHop, 480)
-      getResamplePlan(480, sourceHop)
+      getStreamingResampler(sourceHop, 480)
+      getStreamingResampler(480, sourceHop)
     }
     phase = 'ready'
     postMessage({ type: 'ready', modelBytes: model.byteLength })
@@ -912,41 +1068,63 @@ function workerBootstrap() {
       }
       if (sequence !== lastSequence + 1) {
         consecutiveProcessedFrames = 0
+        wasFiltering = false
         resetOutputQuality(true)
+        resetResamplers()
       }
       lastSequence = sequence
 
-      if (autoBypassed) {
+      if (autoBypassed && !permanentlyBypassed) {
         autoBypassFrames += 1
-        if (autoBypassFrames >= 100) {
+        if (autoBypassFrames >= autoBypassCooldownFrames) {
           autoBypassed = false
           autoBypassFrames = 0
           recoveryWarmupFrames = 20
           resetOverloadGuard()
+          resetResamplers()
           postMessage({ type: 'recovering' })
         }
       }
 
-      const shouldProcess = requestedEnabled && suppressionLevel > 0
-        && !autoBypassed && Boolean(bindings) && Boolean(state)
-      if (!shouldProcess || !bindings || !state) {
+      const filteringRequested = requestedEnabled && suppressionLevel > 0
+        && !autoBypassed && !permanentlyBypassed && Boolean(bindings) && Boolean(state)
+      // On disable or level zero, finish one final aligned hop using the last
+      // positive attenuation limit so the worklet can crossfade clean -> raw
+      // instead of stepping directly onto the dry waveform.
+      const finishFilteredHop = wasFiltering && !filteringRequested
+        && !autoBypassed && !permanentlyBypassed && Boolean(bindings) && Boolean(state)
+
+      if ((!filteringRequested && !finishFilteredHop) || !bindings || !state) {
         consecutiveProcessedFrames = 0
+        wasFiltering = false
         resetOutputQuality(true)
+        resetResamplers()
         returnRawFrame(data, input)
         return
       }
 
       phase = 'processing-frame'
       const startedAt = performance.now()
-      if (input.length !== 480) resampleInto(input, modelInput)
-      const coreInput = input.length === 480 ? input : modelInput
-      rememberRawPower(coreInput, sequence)
-      const processed = bindings.df_process_frame(state, coreInput)
-      consecutiveProcessedFrames = Math.min(4, consecutiveProcessedFrames + 1)
-      if (recoveryWarmupFrames <= 0 && consecutiveProcessedFrames > 3) applyOutputQuality(processed, sequence)
-      else resetOutputQuality()
-      if (input.length === processed.length) input.set(processed)
-      else resampleInto(processed, input)
+      if (suppressionLevel > 0 && suppressionLevel !== appliedSuppressionLevel) {
+        bindings.df_set_atten_lim(state, toAttenuation(suppressionLevel))
+        appliedSuppressionLevel = suppressionLevel
+      }
+      if (input.length === 480) modelInput.set(input)
+      else resampleInto(input, modelInput)
+      rememberRawPower(modelInput, sequence)
+      runCoreInference(modelInput)
+
+      let validOutput = true
+      for (let index = 0; index < 480; index += 1) {
+        const sample = modelInput[index]
+        if (!Number.isFinite(sample)) {
+          validOutput = false
+          break
+        }
+        if (sample > 1) modelInput[index] = 1
+        else if (sample < -1) modelInput[index] = -1
+      }
+
       const frameTimeMs = performance.now() - startedAt
       frameCount += 1
       frameTimeTotal += frameTimeMs
@@ -957,33 +1135,92 @@ function workerBootstrap() {
         ? frameTimeMs
         : rollingFrameTimeMs * 0.95 + frameTimeMs * 0.05
       overDeadlineStreak = frameTimeMs > 9.5 ? overDeadlineStreak + 1 : 0
-      sustainedHighAverageFrames = guardFrameCount > 100 && rollingFrameTimeMs > 8
+      sustainedHighAverageFrames = guardFrameCount > 60 && rollingFrameTimeMs > 8
         ? sustainedHighAverageFrames + 1
         : 0
       const avgFrameTimeMs = frameTimeTotal / frameCount
-      const sustainedOverload = guardFrameCount > 100
-        && (overDeadlineStreak >= 8 || sustainedHighAverageFrames >= 50)
+      const sustainedOverload = guardFrameCount > 30
+        && (overDeadlineStreak >= 8 || (guardFrameCount > 100 && sustainedHighAverageFrames >= 50))
       if (sustainedOverload) {
+        stableFilteredFrames = 0
+        overloadCount += 1
         autoBypassed = true
         autoBypassFrames = 0
         resetOutputQuality(true)
-        postMessage({
-          type: 'overload',
-          avgFrameTimeMs,
-          rollingFrameTimeMs,
-          overDeadlineStreak,
-        })
+        if (overloadCount > MAX_OVERLOAD_RETRIES) {
+          permanentlyBypassed = true
+          postMessage({
+            type: 'overload',
+            avgFrameTimeMs,
+            rollingFrameTimeMs,
+            overDeadlineStreak,
+            permanent: true,
+          })
+        } else {
+          autoBypassCooldownFrames = OVERLOAD_COOLDOWN_FRAMES[overloadCount - 1]
+          postMessage({
+            type: 'overload',
+            avgFrameTimeMs,
+            rollingFrameTimeMs,
+            overDeadlineStreak,
+            permanent: false,
+          })
+        }
       }
 
+      if (!validOutput) {
+        consecutiveProcessedFrames = 0
+        wasFiltering = false
+        resetOutputQuality(true)
+        resetResamplers()
+        phase = 'ready'
+        returnRawFrame(data, input)
+        return
+      }
+
+      consecutiveProcessedFrames = Math.min(4, consecutiveProcessedFrames + 1)
       // DF3 retains three hops of delayed audio. After a dropped capture or
       // bypass, those outputs belong to the previous timeline; keep aligned
       // raw playback until three fresh consecutive inputs flush that delay.
-      let filtered = !autoBypassed && recoveryWarmupFrames <= 0 && consecutiveProcessedFrames > 3
+      const readyFiltered = consecutiveProcessedFrames > 3 && recoveryWarmupFrames <= 0
+      let filtered = (filteringRequested || finishFilteredHop) && readyFiltered
+      if (sustainedOverload && wasFiltering && readyFiltered) {
+        // Deliver this final clean frame so the worklet can crossfade to raw.
+        filtered = true
+      } else if (sustainedOverload) {
+        filtered = false
+      }
       if (recoveryWarmupFrames > 0) {
         recoveryWarmupFrames -= 1
         filtered = false
         if (recoveryWarmupFrames === 0) postMessage({ type: 'recovered' })
       }
+      if (filtered && filteringRequested && !sustainedOverload) {
+        applyOutputQuality(modelInput, sequence)
+      } else {
+        resetOutputQuality()
+      }
+      if (input.length === 480) {
+        input.set(modelInput)
+      } else {
+        resampleInto(modelInput, input)
+        for (let index = 0; index < input.length; index += 1) {
+          const sample = input[index]
+          if (!Number.isFinite(sample)) input[index] = 0
+          else if (sample > 1) input[index] = 1
+          else if (sample < -1) input[index] = -1
+        }
+      }
+
+      wasFiltering = filtered && filteringRequested && !sustainedOverload
+      if (wasFiltering && frameTimeMs <= 8) {
+        stableFilteredFrames += 1
+        if (stableFilteredFrames >= 3000) {
+          overloadCount = 0
+          stableFilteredFrames = 0
+        }
+      }
+
       const shouldPostStats = frameCount % 500 === 0
       phase = 'ready'
       dataPort.postMessage({
@@ -1009,7 +1246,9 @@ function workerBootstrap() {
       const stack = error instanceof Error ? error.stack : undefined
       requestedEnabled = false
       consecutiveProcessedFrames = 0
+      wasFiltering = false
       resetOutputQuality(true)
+      resetResamplers()
       if (!errorReported) {
         errorReported = true
         postMessage({ type: 'error', message, phase, stack })
@@ -1035,12 +1274,18 @@ function workerBootstrap() {
         resetOutputQuality(true)
         if (nextEnabled && !requestedEnabled) {
           recoveryWarmupFrames = 20
+          autoBypassed = false
+          permanentlyBypassed = false
+          overloadCount = 0
+          stableFilteredFrames = 0
           resetOverloadGuard()
+          resetResamplers()
           errorReported = false
         }
         requestedEnabled = nextEnabled
         if (!nextEnabled) {
           autoBypassed = false
+          permanentlyBypassed = false
           recoveryWarmupFrames = 0
         }
         return
@@ -1050,24 +1295,34 @@ function workerBootstrap() {
         if (nextLevel === suppressionLevel) return
         resetOutputQuality(true)
         if (nextLevel > 0 && suppressionLevel === 0) {
-          // A zero attenuation limit makes the core return undelayed input.
-          // Keep it on the aligned bypass path, then flush before resuming.
+          // A zero attenuation limit routes through the aligned bypass path;
+          // warm the model before resuming filtered playback.
           recoveryWarmupFrames = 20
           resetOverloadGuard()
+          resetResamplers()
         }
         suppressionLevel = nextLevel
         if (nextLevel === 0) {
-          consecutiveProcessedFrames = 0
           autoBypassed = false
           autoBypassFrames = 0
           recoveryWarmupFrames = 0
+        } else if (bindings && state) {
+          bindings.df_set_atten_lim(state, toAttenuation(nextLevel))
+          appliedSuppressionLevel = nextLevel
         }
-        if (bindings && state) bindings.df_set_atten_lim(state, toAttenuation(nextLevel))
         return
       }
       if (data.type === 'destroy') {
         dataPort?.close()
         dataPort = null
+        if (bindings && state) {
+          try {
+            bindings.df_free?.(state)
+          } catch {
+            // Worker termination still reclaims WASM linear memory.
+          }
+          state = null
+        }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -1155,6 +1410,7 @@ export async function createDeepFilterRuntimeNode(
     maxQueueDepth: 0,
     avgFrameTimeMs: 0,
     p95FrameTimeMs: 0,
+    transportHops: deepFilterTransportHops(latencyMode),
   }
   let lastTelemetryLogAt = 0
   let lastLoggedLateFrames = 0
@@ -1211,12 +1467,20 @@ export async function createDeepFilterRuntimeNode(
       return
     }
     if (data.type === 'overload') {
-      logRuntime('warn', 'OVERLOAD: sustained processing load exceeded the real-time budget; using delayed raw audio during cooldown.', {
+      const permanent = data.permanent === true
+      logRuntime('warn', permanent
+        ? 'OVERLOAD: repeated processing overloads latched delayed raw bypass for this session; re-enable to retry.'
+        : 'OVERLOAD: sustained processing load exceeded the real-time budget; using delayed raw audio during cooldown.', {
         avgFrameTimeMs: Number(data.avgFrameTimeMs || 0),
         rollingFrameTimeMs: Number(data.rollingFrameTimeMs || 0),
         overDeadlineStreak: Number(data.overDeadlineStreak || 0),
+        permanent,
       })
-      emit({ type: 'overload', avgFrameTimeMs: Number(data.avgFrameTimeMs || 0) })
+      emit({
+        type: 'overload',
+        avgFrameTimeMs: Number(data.avgFrameTimeMs || 0),
+        permanent,
+      })
       return
     }
     if (data.type === 'recovering') {
@@ -1241,12 +1505,25 @@ export async function createDeepFilterRuntimeNode(
       resolvePrimed = null
       return
     }
+    if (data.type === 'latency-adapted') {
+      const nextHops = Number(data.transportHops || telemetry.transportHops || 3)
+      telemetry.transportHops = nextHops
+      logRuntime('info', 'ADAPTIVE BUFFER: expanded bounded transport buffer after repeated late frames.', {
+        transportHops: nextHops,
+        algorithmicLatencyMs: (nextHops + 3) * 10,
+      })
+      emit({ type: 'stats', ...telemetry })
+      return
+    }
     if (data.type === 'telemetry') {
       telemetry.lateFrames = Number(data.lateFrames || 0)
       telemetry.droppedFrames = Number(data.droppedFrames || 0)
       telemetry.underruns = Number(data.underruns || 0)
       telemetry.queueDepth = Number(data.queueDepth || 0)
       telemetry.maxQueueDepth = Number(data.maxQueueDepth || 0)
+      if (Number.isFinite(Number(data.transportHops))) {
+        telemetry.transportHops = Number(data.transportHops)
+      }
       publishTelemetry()
     }
   }
@@ -1288,8 +1565,26 @@ export async function createDeepFilterRuntimeNode(
       node.port.postMessage({ type: 'enabled', enabled: requestedEnabled && suppressionLevel > 0 })
       worker.postMessage({ type: 'suppression-level', level: suppressionLevel })
     },
-    waitUntilPrimed() {
-      return primed
+    waitUntilPrimed(timeoutMs = 5000) {
+      if (!timeoutMs || timeoutMs <= 0) return primed
+      return new Promise<void>(resolve => {
+        let settled = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          logRuntime('warn', 'PRIME TIMEOUT: audio context did not start rendering in time; exposing processed track before priming completed.', {
+            timeoutMs,
+            audioContextState: audioContext.state,
+          })
+          resolve()
+        }, timeoutMs)
+        void primed.then(() => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve()
+        })
+      })
     },
     destroy() {
       if (destroyed) return

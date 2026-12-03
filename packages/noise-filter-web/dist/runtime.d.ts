@@ -10,17 +10,6 @@ export interface DeepFilterRuntimeOptions {
     pauseSuppression?: boolean;
     onEvent?: (event: DeepFilterRuntimeEvent) => void;
 }
-export type DeepFilterRuntimeEvent = {
-    type: 'ready';
-} | {
-    type: 'error';
-    error: Error;
-} | {
-    type: 'overload';
-    avgFrameTimeMs: number;
-} | ({
-    type: 'stats';
-} & DeepFilterRuntimeStats);
 export interface DeepFilterRuntimeStats {
     processedFrames: number;
     lateFrames: number;
@@ -30,11 +19,24 @@ export interface DeepFilterRuntimeStats {
     maxQueueDepth: number;
     avgFrameTimeMs: number;
     p95FrameTimeMs: number;
+    transportHops?: number;
 }
+export type DeepFilterRuntimeEvent = {
+    type: 'ready';
+} | {
+    type: 'error';
+    error: Error;
+} | {
+    type: 'overload';
+    avgFrameTimeMs: number;
+    permanent?: boolean;
+} | ({
+    type: 'stats';
+} & DeepFilterRuntimeStats);
 interface RuntimeController {
     setEnabled(enabled: boolean): void;
     setSuppressionLevel(level: number): void;
-    waitUntilPrimed(): Promise<void>;
+    waitUntilPrimed(timeoutMs?: number): Promise<void>;
     destroy(): void;
 }
 export declare function resolveDeepFilterLatencyMode(value: unknown): DeepFilterLatencyMode;

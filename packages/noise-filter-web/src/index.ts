@@ -113,7 +113,7 @@ export class DeepFilterProcessor extends EventTarget {
     p95FrameTimeMs: 0,
     // Updated in the constructor from the selected bounded transport profile
     // plus DF3's one-hop STFT delay and two-hop model lookahead.
-    algorithmicLatencyMs: 50,
+    algorithmicLatencyMs: 60,
     droppedFrames: 0,
     underruns: 0,
     queueDepth: 0,
@@ -214,12 +214,21 @@ export class DeepFilterProcessor extends EventTarget {
       controller?.setSuppressionLevel(this.suppressionLevel)
       source = options.audioContext.createMediaStreamSource(new MediaStream([options.track]))
       destination = options.audioContext.createMediaStreamDestination()
+      try {
+        destination.channelCount = 1
+        destination.channelCountMode = 'explicit'
+      } catch {
+        // Some browsers keep MediaStreamAudioDestinationNode fixed at stereo.
+      }
       this.sourceNode = source
       this.destinationNode = destination
       this.runtimeNode = runtime
       source.connect(runtime)
       runtime.connect(destination)
-      await controller?.waitUntilPrimed()
+      if (options.audioContext.state === 'suspended') {
+        await options.audioContext.resume().catch(() => undefined)
+      }
+      await controller?.waitUntilPrimed(5000)
       if (!current()) throw new Error('DeepFilterNet3 connection was cancelled')
       this.processedTrack = destination.stream.getAudioTracks()[0]
       console.info('[MeetBridge DeepFilterNet3] TRACK ATTACHED: processed microphone track is ready for LiveKit publication.', {
@@ -246,7 +255,12 @@ export class DeepFilterProcessor extends EventTarget {
     }
     if (event.type === 'overload') {
       this.stats.avgFrameTimeMs = event.avgFrameTimeMs
-      this.dispatchEvent(new CustomEvent('overload', { detail: this.getStats() }))
+      this.dispatchEvent(new CustomEvent('overload', {
+        detail: {
+          ...this.getStats(),
+          ...(event.permanent ? { permanent: true } : {}),
+        },
+      }))
       return
     }
     if (event.type === 'stats') {
@@ -258,6 +272,9 @@ export class DeepFilterProcessor extends EventTarget {
       this.stats.underruns = event.underruns
       this.stats.queueDepth = event.queueDepth
       this.stats.maxQueueDepth = event.maxQueueDepth
+      if (typeof event.transportHops === 'number' && Number.isFinite(event.transportHops)) {
+        this.stats.algorithmicLatencyMs = (event.transportHops + 3) * 10
+      }
       return
     }
     this.dispatchEvent(new CustomEvent('error', { detail: event.error }))

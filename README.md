@@ -25,7 +25,7 @@ Visit **[meetbridge.co](https://meetbridge.co)** to learn about MeetBridge and i
 
 ## Overview
 
-Versioned DeepFilterNet3 integration packages with source code, model assets, and prebuilt platform artifacts. Release `0.2.2` uses DeepFilterNet3 at 48 kHz with tract `0.23.3`.
+Versioned DeepFilterNet3 integration packages with source code, model assets, and prebuilt platform artifacts. Web/Electron release `0.2.3` (and React Native `0.2.2`) uses DeepFilterNet3 at 48 kHz with tract `0.23.3`.
 
 The repository contains both the source needed to maintain the integration and the prebuilt binaries consumed by applications. Installing a released package does **not** build Rust and does not require Cargo, wasm-pack, cargo-ndk, CMake, or Xcode. Rebuilding the core is necessary only when DeepFilterNet/tract, Rust FFI code, compiler settings, or a native target changes.
 
@@ -46,12 +46,12 @@ Model inference runs in a dedicated Worker. An AudioWorklet and that Worker exch
 
 Monotonic sequence numbers, bounded two-to-four-hop transport profiles, stale-result rejection, time-aligned raw fallback, and a 10 ms raised-cosine crossfade preserve continuity without blocking the audio render thread.
 
-The default `low` profile uses two transport hops. Including DeepFilterNet3's three-hop model/STFT delay, the estimated algorithmic latency is:
+The default `balanced` profile uses three transport hops. Including DeepFilterNet3's three-hop model/STFT delay, the estimated algorithmic latency is:
 
 | Transport profile | Estimated algorithmic latency |
 | --- | --- |
-| `low` (default) | 50 ms |
-| `balanced` | 60 ms |
+| `low` | 50 ms |
+| `balanced` (default) | 60 ms |
 | `resilient` | 70 ms |
 
 ### Android and iOS

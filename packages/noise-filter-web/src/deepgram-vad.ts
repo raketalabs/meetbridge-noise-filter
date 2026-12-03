@@ -88,11 +88,22 @@ function deepgramVadWorkletBootstrap() {
     resamplePhase = 0
     resampleSum = 0
     resampleCount = 0
+    useAntiAlias = false
+    lpB0 = 1
+    lpB1 = 0
+    lpB2 = 0
+    lpA1 = 0
+    lpA2 = 0
+    lpZ1 = 0
+    lpZ2 = 0
     sequence = 0
     speaking = false
     attackFrames = 1
     attackCount = 0
     hangoverRemaining = 0
+    continuousSpeakingFrames = 0
+    speakingMinWindowFrames = 0
+    speakingWindowMinDbfs = 0
     noiseFloorDbfs = -70
     openThresholdDbfs = -55
     destroyed = false
@@ -113,9 +124,26 @@ function deepgramVadWorkletBootstrap() {
       this.frameMs = Math.max(10, Math.round(Number(config?.frameMs) || 20))
       this.frameSamples = Math.max(1, Math.round(this.targetSampleRate * this.frameMs / 1000))
       this.preRollFrames = Math.max(1, Math.round((Number(config?.preRollMs) || 160) / this.frameMs))
-      this.hangoverFrames = Math.max(1, Math.round((Number(config?.hangoverMs) || 160) / this.frameMs))
+      this.hangoverFrames = Math.max(1, Math.round((Number(config?.hangoverMs) || 300) / this.frameMs))
       this.speechMarginDb = Math.max(3, Number(config?.speechMarginDb) || 10)
       this.absoluteThresholdDbfs = Math.max(-70, Math.min(-35, Number(config?.absoluteThresholdDbfs) || -55))
+
+      if (this.targetSampleRate < sampleRate) {
+        // 2nd-order Butterworth anti-aliasing low-pass filter before decimation
+        // so high-frequency energy does not fold back into the 16 kHz STT band.
+        const cutoffHz = Math.min(this.targetSampleRate * 0.42, sampleRate * 0.45)
+        const w0 = 2 * Math.PI * cutoffHz / sampleRate
+        const cosW0 = Math.cos(w0)
+        const sinW0 = Math.sin(w0)
+        const alpha = sinW0 / Math.SQRT2
+        const a0 = 1 + alpha
+        this.lpB0 = ((1 - cosW0) * 0.5) / a0
+        this.lpB1 = (1 - cosW0) / a0
+        this.lpB2 = this.lpB0
+        this.lpA1 = (-2 * cosW0) / a0
+        this.lpA2 = (1 - alpha) / a0
+        this.useAntiAlias = true
+      }
 
       this.slotFrames = []
       this.freeSlots = new Int16Array(this.slotCount)
@@ -265,6 +293,9 @@ function deepgramVadWorkletBootstrap() {
           this.speaking = true
           this.attackCount = 0
           this.hangoverRemaining = this.hangoverFrames
+          this.continuousSpeakingFrames = 0
+          this.speakingMinWindowFrames = 0
+          this.speakingWindowMinDbfs = 0
           this.port.postMessage(this.speechStartMessage)
           this.flushPreRoll()
         } else {
@@ -272,12 +303,31 @@ function deepgramVadWorkletBootstrap() {
         }
       } else {
         this.sendSlot(slotId, sequence, dbfs)
+        this.continuousSpeakingFrames += 1
+        if (this.continuousSpeakingFrames > 150) {
+          // If ambient noise rises suddenly above openThreshold, track the
+          // quietest frame across each 1-second window so noiseFloorDbfs can
+          // slowly adapt upward instead of latching speaking=true forever.
+          this.speakingWindowMinDbfs = this.speakingMinWindowFrames === 0
+            ? dbfs
+            : Math.min(this.speakingWindowMinDbfs, dbfs)
+          this.speakingMinWindowFrames += 1
+          if (this.speakingMinWindowFrames >= 50) {
+            const floorTarget = Math.max(-100, Math.min(-40, this.speakingWindowMinDbfs))
+            if (floorTarget > this.noiseFloorDbfs) {
+              this.noiseFloorDbfs = this.noiseFloorDbfs * 0.85 + floorTarget * 0.15
+            }
+            this.speakingMinWindowFrames = 0
+          }
+        }
         if (dbfs >= closeThreshold) this.hangoverRemaining = this.hangoverFrames
         else this.hangoverRemaining -= 1
 
         if (this.hangoverRemaining <= 0) {
           this.speaking = false
           this.hangoverRemaining = 0
+          this.continuousSpeakingFrames = 0
+          this.speakingMinWindowFrames = 0
           this.port.postMessage(this.speechEndMessage)
         }
       }
@@ -319,6 +369,12 @@ function deepgramVadWorkletBootstrap() {
           for (let channel = 0; channel < input.length; channel += 1) mono += input[channel]?.[index] || 0
           mono /= input.length
         }
+        if (this.useAntiAlias) {
+          const filtered = this.lpB0 * mono + this.lpZ1
+          this.lpZ1 = this.lpB1 * mono - this.lpA1 * filtered + this.lpZ2
+          this.lpZ2 = this.lpB2 * mono - this.lpA2 * filtered
+          mono = filtered
+        }
         this.resampleSum += mono
         this.resampleCount += 1
         this.resamplePhase += this.targetSampleRate
@@ -351,7 +407,7 @@ export async function createDeepgramVadPcmStream(
   }
 
   const preRollMs = Math.round(clampNumber(options.preRollMs, 160, 80, 400))
-  const hangoverMs = Math.round(clampNumber(options.hangoverMs, 160, 120, 400))
+  const hangoverMs = Math.round(clampNumber(options.hangoverMs, 300, 120, 800))
   const clone = options.track.clone()
   clone.enabled = true
   const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' })

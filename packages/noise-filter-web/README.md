@@ -50,7 +50,9 @@ raw first packet and preserves a browser fallback if assets cannot load.
 
 - DeepFilterProcessor accepts suppressionLevel from 0 to 100, enabled, and a
   latencyMode of low, balanced, or resilient. The defaults are suppression 70
-  and low latency. Use balanced only on devices that show sustained underruns.
+  (~21.4 dB attenuation limit) and balanced latency (60 ms). If explicit low
+  mode experiences repeated late frames, the worklet boundedly steps up the
+  transport buffer (never exceeding 4 hops / 70 ms).
 - postFilter and pauseSuppression default to true. Either can be disabled in
   the constructor or createNoiseFilterNode options independently.
 - setSuppressionLevel changes attenuation without rebuilding the graph.
@@ -66,8 +68,8 @@ raw first packet and preserves a browser fallback if assets cannot load.
 - prepareDeepFilter verifies the package assets before capture.
 
 Events are ready, error, and overload. A sustained overload uses delayed raw
-audio during a bounded cooldown, warms the model state, and crossfades back to
-filtered output without blocking the audio thread.
+audio during an exponentially backed-off cooldown and latches a session bypass
+circuit breaker after repeated overloads without blocking the audio thread.
 
 ## Signal path
 
@@ -80,21 +82,22 @@ playback backlog is capped at that selected depth and stale results are never
 played later.
 
 The raw ring spans the selected transport jitter plus DF3's inherent three-hop
-delay (one STFT hop plus two model-lookahead hops). Result sequence N is paired
-with raw sequence N - 3. If the filtered frame misses its playback deadline,
-the worklet discards any late result and plays that time-aligned raw frame.
-Filtered/raw transitions use a precomputed full-hop 10 ms raised-cosine
-crossfade. The fallback leg preserves the raw waveform and fades only the
-boundary correction; it does not recursively smear speech samples. After an
-underrun, consecutive filtered hops are required before the filter fades back
-in, preventing rapid raw/filtered flutter. The worker uses a preallocated
-windowed-sinc destination when a non-48 kHz
-AudioContext needs resampling; the 48 kHz path retains the native 480-sample
-DeepFilterNet3 hop.
+delay (one STFT hop plus two model-lookahead hops), plus sample-level group
+delay compensation when resampling non-48 kHz capture rates. Result sequence N
+is paired with raw sequence N - 3. If the filtered frame misses its playback
+deadline, the worklet discards any late result and plays that time-aligned raw
+frame. Filtered/raw transitions use a precomputed full-hop 10 ms raised-cosine
+crossfade in both directions when a filtered frame is available, and decay only
+the clamped boundary offset on an underrun. After an underrun, consecutive
+filtered hops are required before the filter fades back in, preventing rapid
+raw/filtered flutter. When a non-48 kHz AudioContext needs resampling, the
+worker runs a stateful 24-tap Blackman-windowed sinc resampler that preserves
+overlap across 10 ms frame boundaries; the 48 kHz path remains bit-exact with
+the native 480-sample DeepFilterNet3 hop.
 
 The estimated end-to-end algorithmic delay is 50 ms in low mode, 60 ms in
-balanced mode, and 70 ms in resilient mode. Inference remains in the Worker;
-the AudioWorklet render thread never waits for the model.
+balanced mode (default), and 70 ms in resilient mode. Inference remains in the
+Worker; the AudioWorklet render thread never waits for the model.
 
 ## Gentle residual suppression
 
@@ -110,10 +113,10 @@ removes up to 1 dB; pause suppression adds up to 3 dB below -58 dBFS. Gain close
 gradually over a 150 ms time constant and is interpolated within each hop.
 The combined reduction never exceeds 4 dB and never hard-mutes the microphone.
 
-Any frame outside those conservative conditions restores unity for the entire
-hop and restarts the hold, protecting possible speech onsets and tails. This
-is an energy heuristic, not a speech classifier. Bypass, warmup, frame gaps,
-and suppression-level changes reset its state. A suppressionLevel of zero
+Any frame outside those conservative conditions ramps smoothly back to unity
+over 2 ms and restarts the hold, protecting possible speech onsets and tails.
+This is an energy heuristic, not a speech classifier. Bypass, warmup, frame
+gaps, and suppression-level changes reset its state. A suppressionLevel of zero
 uses the existing time-aligned raw path, avoiding the core's zero-delay bypass.
 To use only the model output, set both postFilter and pauseSuppression to false.
 The stages add no buffering delay or model download.
@@ -121,12 +124,12 @@ The stages add no buffering delay or model download.
 ## Deepgram speech-gated PCM
 
 createDeepgramVadPcmStream creates a separate STT-only tap from the processed
-microphone track. It converts the track to mono 16 kHz linear16 frames in an
-AudioWorklet and sends only speech-active 20 ms frames to its callback. The
-default adaptive gate keeps 160 ms of pre-roll, uses a 20 ms attack, and sends
-160 ms of trailing audio so Deepgram endpointing can observe the pause without
-continuously receiving silence. This tap does not change the 48 kHz LiveKit
-publication track.
+microphone track. It applies an anti-aliasing low-pass filter, converts the
+track to mono 16 kHz linear16 frames in an AudioWorklet, and sends only
+speech-active 20 ms frames to its callback. The default adaptive gate keeps
+160 ms of pre-roll, uses a 20 ms attack, and sends 300 ms of trailing audio so
+Deepgram endpointing can observe natural pauses without continuously receiving
+silence. This tap does not change the 48 kHz LiveKit publication track.
 
 The worklet keeps an adaptive noise-floor estimate and uses a fixed frame pool.
 Silence remains in the pre-roll ring rather than crossing the main thread.

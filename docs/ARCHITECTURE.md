@@ -25,14 +25,15 @@ it.
 
 | Profile | Transport hops | Estimated total algorithmic delay | Use |
 | --- | ---: | ---: | --- |
-| `low` | 2 | 50 ms | Default; current Web/Electron target |
-| `balanced` | 3 | 60 ms | Slower clients with sustained underruns |
-| `resilient` | 4 | 70 ms | Exceptional, persistently contended clients |
+| `low` | 2 | 50 ms | Lowest delay on fast clients; escalates boundedly if late frames persist |
+| `balanced` | 3 | 60 ms | Default; reliable Web/Electron target across 128-sample render quanta |
+| `resilient` | 4 | 70 ms | Maximum bounded headroom for persistently contended clients |
 
 The additional 30 ms is the DeepFilterNet3 STFT/model lookahead. Queue depth
-never expands to absorb CPU pressure. If inference misses its deadline, the
-system drops that stale result and uses the corresponding delayed raw frame;
-latency therefore stays fixed and speech is not replayed or reordered.
+never expands past the 4-hop upper bound to absorb CPU pressure. If inference
+misses its deadline, the system drops that stale result and uses the
+corresponding delayed raw frame; latency therefore stays bounded and speech is
+not replayed or reordered.
 
 ## Why this differs from AudioWorklet-only implementations
 

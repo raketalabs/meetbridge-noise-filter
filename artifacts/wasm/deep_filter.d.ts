@@ -20,6 +20,11 @@ export class DFState {
 export function df_create(model_bytes: Uint8Array, atten_lim: number): number;
 
 /**
+ * Free a DeepFilterNet Model created via `df_create`.
+ */
+export function df_free(st: number): void;
+
+/**
  * Get DeepFilterNet frame size in samples.
  */
 export function df_get_frame_length(st: number): number;
@@ -36,6 +41,18 @@ export function df_get_frame_length(st: number): number;
  *     - Local SNR of the current frame.
  */
 export function df_process_frame(st: number, input: Float32Array): Float32Array;
+
+/**
+ * Processes a chunk of samples in-place without allocating a new JS Float32Array.
+ *
+ * Args:
+ *     - st: Created via df_create()
+ *     - frame: Input/output buffer of length df_get_frame_length()
+ *
+ * Returns:
+ *     - Local SNR of the current frame.
+ */
+export function df_process_frame_in_place(st: number, frame: Float32Array): number;
 
 /**
  * Set DeepFilterNet attenuation limit.
@@ -59,8 +76,10 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_dfstate_free: (a: number, b: number) => void;
     readonly df_create: (a: number, b: number, c: number) => number;
+    readonly df_free: (a: number) => void;
     readonly df_get_frame_length: (a: number) => number;
     readonly df_process_frame: (a: number, b: number, c: number) => any;
+    readonly df_process_frame_in_place: (a: number, b: number, c: number, d: any) => number;
     readonly df_set_atten_lim: (a: number, b: number) => void;
     readonly df_set_post_filter_beta: (a: number, b: number) => void;
     readonly __wbindgen_exn_store_command_export: (a: number) => void;

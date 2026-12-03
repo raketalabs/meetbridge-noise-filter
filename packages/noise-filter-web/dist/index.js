@@ -1,10 +1,10 @@
-// src/runtime.ts
+// packages/noise-filter-web/src/runtime.ts
 var DEEP_FILTER_SAMPLE_RATE = 48e3;
 var DEEP_FILTER_HOP_SIZE = 480;
 var PROCESSOR_NAME = "meetbridge-deepfilternet3";
 var DEFAULT_ASSET_BASE_URL = "/deepfilternet/";
 var DEFAULT_SUPPRESSION_LEVEL = 70;
-var DEFAULT_LATENCY_MODE = "low";
+var DEFAULT_LATENCY_MODE = "balanced";
 var LOG_PREFIX = "[MeetBridge DeepFilterNet3]";
 var workletModules = /* @__PURE__ */ new WeakMap();
 var controllers = /* @__PURE__ */ new WeakMap();
@@ -19,13 +19,13 @@ function clampLevel(value) {
   return Math.max(0, Math.min(100, Math.round(numeric)));
 }
 function resolveDeepFilterLatencyMode(value) {
-  if (value === "balanced" || value === "resilient") return value;
+  if (value === "low" || value === "balanced" || value === "resilient") return value;
   return DEFAULT_LATENCY_MODE;
 }
 function deepFilterTransportHops(mode) {
   if (mode === "resilient") return 4;
-  if (mode === "balanced") return 3;
-  return 2;
+  if (mode === "low") return 2;
+  return 3;
 }
 function resolveAssetUrl(file, assetBaseUrl) {
   const base = (assetBaseUrl || DEFAULT_ASSET_BASE_URL).endsWith("/") ? assetBaseUrl || DEFAULT_ASSET_BASE_URL : (assetBaseUrl || DEFAULT_ASSET_BASE_URL) + "/";
@@ -47,26 +47,29 @@ function getDeepFilterAssetUrls(assetBaseUrl) {
 function canUseDeepFilterRuntime() {
   return typeof window !== "undefined" && typeof AudioWorkletNode !== "undefined" && typeof Worker !== "undefined" && typeof MessageChannel !== "undefined" && typeof WebAssembly !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function";
 }
-const assetManifests = new Map();
+var assetManifests = /* @__PURE__ */ new Map();
 async function resolveDeepFilterAssets(assetBaseUrl) {
   const assets = getDeepFilterAssetUrls(assetBaseUrl);
   const cached = assetManifests.get(assets.manifestUrl);
   if (cached && cached.expiresAt > Date.now()) return cached.pending;
   const pending = (async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
+    const timeout = setTimeout(() => controller.abort(), 1e4);
     try {
-      const response = await fetch(assets.manifestUrl, { cache: 'no-cache', signal: controller.signal });
+      const response = await fetch(assets.manifestUrl, {
+        cache: "no-cache",
+        signal: controller.signal
+      });
       if (!response.ok) throw new Error(`Deployment manifest returned HTTP ${response.status}`);
       const manifest = await response.json();
       const files = Array.isArray(manifest.files) ? manifest.files : [];
-      const expectedFiles = ['deep_filter.js', 'deep_filter_bg.wasm', 'DeepFilterNet3_onnx.tar.gz.bin'];
-      if (manifest.available !== true || !expectedFiles.every(file => files.includes(file))) {
-        throw new Error('WASM/model assets have not been staged');
+      const expectedFiles = ["deep_filter.js", "deep_filter_bg.wasm", "DeepFilterNet3_onnx.tar.gz.bin"];
+      if (manifest.available !== true || !expectedFiles.every((file) => files.includes(file))) {
+        throw new Error("WASM/model assets have not been staged");
       }
       const versioned = (url, file) => {
         const revision = manifest.revisions?.[file];
-        return typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) ? `${url}?v=${revision}` : url;
+        return typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision) ? `${url}?v=${revision}` : url;
       };
       return {
         ...assets,
@@ -78,7 +81,7 @@ async function resolveDeepFilterAssets(assetBaseUrl) {
       clearTimeout(timeout);
     }
   })();
-  assetManifests.set(assets.manifestUrl, { expiresAt: Date.now() + 60000, pending });
+  assetManifests.set(assets.manifestUrl, { expiresAt: Date.now() + 6e4, pending });
   try {
     return await pending;
   } catch (error) {
@@ -88,22 +91,24 @@ async function resolveDeepFilterAssets(assetBaseUrl) {
 }
 async function preflightDeepFilterRuntime(assetBaseUrl) {
   if (!canUseDeepFilterRuntime()) {
-    logRuntime('warn', 'UNAVAILABLE: this renderer does not support AudioWorklet, Worker, or WebAssembly.');
+    logRuntime("warn", "UNAVAILABLE: this renderer does not support AudioWorklet, Worker, or WebAssembly.");
     return false;
   }
   try {
     const assets = await resolveDeepFilterAssets(assetBaseUrl);
-    logRuntime('info', 'ASSETS READY: deployment manifest validated; model and WASM load when the microphone starts.', assets);
+    logRuntime("info", "ASSETS READY: deployment manifest validated; model and WASM load when the microphone starts.", assets);
     return true;
   } catch (error) {
-    logRuntime('warn', 'UNAVAILABLE: asset manifest could not be prepared; using browser fallback.', error);
+    logRuntime("warn", "UNAVAILABLE: asset manifest could not be prepared; using browser fallback.", error);
     return false;
   }
 }
 function workletBootstrap() {
   class MeetBridgeDeepFilterWorklet extends AudioWorkletProcessor {
     sourceHop;
+    resampleDelaySamples = 0;
     primeHops = 3;
+    maxPrimeHops = 4;
     // The committed DF3 model has one STFT hop plus two configured lookahead
     // hops. A result returned for capture sequence N therefore represents the
     // audio from sequence N - 3.
@@ -116,7 +121,7 @@ function workletBootstrap() {
     destroyed = false;
     rawFrames;
     rawSequences;
-    rawSlotCount = 8;
+    rawSlotCount = 12;
     captureOffset = 0;
     captureSequence = 0;
     slotBuffers;
@@ -124,14 +129,14 @@ function workletBootstrap() {
     freeSlotCount;
     frameMessages;
     frameTransfers;
-    slotCount = 8;
+    slotCount = 10;
     inFlight = 0;
     resultFrames;
     resultSequences;
     resultFiltered;
     resultQueued;
     resultCaptureSlots;
-    resultSlotCount = 5;
+    resultSlotCount = 8;
     queueDepth = 0;
     maxQueueDepth = 0;
     playbackStarted = false;
@@ -140,6 +145,7 @@ function workletBootstrap() {
     playbackOffset = 0;
     playbackResultIndex = -1;
     playbackRawIndex = -1;
+    playbackPrevRawIndex = -1;
     playbackHasFiltered = false;
     playbackModeFiltered = false;
     fadeCurve;
@@ -149,6 +155,17 @@ function workletBootstrap() {
     transitionCorrection = 0;
     fallbackHoldRemaining = 0;
     lastOutput = 0;
+    // Bounded adaptive transport buffer escalation (strictly capped at
+    // maxPrimeHops = 4 / 70 ms total) prevents sustained underrun flutter when
+    // low-mode quantum alignment leaves too little headroom on a client.
+    adaptWindowHops = 0;
+    adaptMissedHops = 0;
+    adaptCooldownHops = 0;
+    pendingBufferExpand = false;
+    bufferHoldActive = false;
+    bufferHoldStart = 0;
+    bufferHoldTarget = 0;
+    bufferExpandMessage = { type: "latency-adapted", transportHops: 3 };
     lateFrames = 0;
     droppedFrames = 0;
     underruns = 0;
@@ -158,13 +175,15 @@ function workletBootstrap() {
     constructor(options) {
       super();
       const config = options.processorOptions;
-      const latencyMode = config?.latencyMode === "balanced" || config?.latencyMode === "resilient" ? config.latencyMode : "low";
-      this.primeHops = latencyMode === "resilient" ? 4 : latencyMode === "balanced" ? 3 : 2;
-      this.maxBacklog = this.primeHops;
+      const latencyMode = config?.latencyMode === "low" || config?.latencyMode === "resilient" ? config.latencyMode : "balanced";
+      this.primeHops = latencyMode === "resilient" ? 4 : latencyMode === "low" ? 2 : 3;
+      this.maxBacklog = Math.max(3, this.primeHops);
       this.fallbackHoldHops = latencyMode === "resilient" ? 3 : 2;
-      this.rawSlotCount = Math.max(8, this.primeHops + this.coreDelayHops + 2);
-      this.resultSlotCount = this.maxBacklog + 3;
+      this.rawSlotCount = 12;
+      this.slotCount = 10;
+      this.resultSlotCount = 8;
       this.sourceHop = Math.max(1, Math.round(sampleRate / 100));
+      this.resampleDelaySamples = this.sourceHop === 480 ? 0 : Math.min(this.sourceHop - 1, Math.max(0, Math.round(12 + 12 * this.sourceHop / 480)));
       this.crossfadeSamples = this.sourceHop;
       this.enabled = config?.enabled !== false;
       this.rawFrames = [];
@@ -211,7 +230,8 @@ function workletBootstrap() {
         droppedFrames: 0,
         underruns: 0,
         queueDepth: 0,
-        maxQueueDepth: 0
+        maxQueueDepth: 0,
+        transportHops: this.primeHops
       };
       this.port.onmessage = (event) => {
         const data = event.data;
@@ -258,6 +278,16 @@ function workletBootstrap() {
       this.resultCaptureSlots[resultIndex] = -1;
       this.releaseCaptureSlot(slotId);
     }
+    readRawSample(offset) {
+      const rawIndex = this.playbackRawIndex;
+      if (rawIndex < 0) return this.lastOutput;
+      if (this.resampleDelaySamples === 0) return this.rawFrames[rawIndex][offset];
+      const shifted = offset - this.resampleDelaySamples;
+      if (shifted >= 0) return this.rawFrames[rawIndex][shifted];
+      const prevRawIndex = this.playbackPrevRawIndex;
+      if (prevRawIndex < 0) return 0;
+      return this.rawFrames[prevRawIndex][this.sourceHop + shifted];
+    }
     handleWorkerMessage(event) {
       const data = event.data;
       if (!data || data.type !== "result" || !data.samples) return;
@@ -272,7 +302,7 @@ function workletBootstrap() {
         this.releaseCaptureSlot(slotId);
         return;
       }
-      const playbackAlreadyStarted = this.playbackStarted && (sequence < this.playbackSequence || sequence === this.playbackSequence && this.playbackOffset > 0);
+      const playbackAlreadyStarted = this.playbackStarted && (sequence < this.playbackSequence || !this.bufferHoldActive && sequence === this.playbackSequence && this.playbackOffset > 0);
       if (playbackAlreadyStarted) {
         this.lateFrames += 1;
         this.releaseCaptureSlot(slotId);
@@ -312,7 +342,6 @@ function workletBootstrap() {
     }
     finishCaptureFrame() {
       const sequence = this.captureSequence;
-      // Admit completed capture independently of the bounded playback queue.
       const slotId = this.acquireCaptureSlot();
       const buffer = slotId >= 0 ? this.slotBuffers[slotId] : null;
       if (slotId >= 0 && buffer && this.dataPort) {
@@ -354,6 +383,28 @@ function workletBootstrap() {
         this.playbackRawIndex = -1;
         this.underruns += 1;
       }
+      const prevRawSequence = rawSequence - 1;
+      this.playbackPrevRawIndex = prevRawSequence >= 0 ? prevRawSequence % this.rawSlotCount : -1;
+      if (prevRawSequence >= 0 && this.rawSequences[this.playbackPrevRawIndex] !== prevRawSequence) {
+        this.playbackPrevRawIndex = -1;
+      }
+      if (this.pendingBufferExpand && this.primeHops < this.maxPrimeHops) {
+        this.pendingBufferExpand = false;
+        this.primeHops += 1;
+        this.maxBacklog = Math.max(3, this.primeHops);
+        this.bufferHoldActive = true;
+        this.bufferHoldStart = this.lastOutput;
+        this.bufferHoldTarget = this.playbackRawIndex >= 0 ? this.readRawSample(0) : 0;
+        this.playbackResultIndex = -1;
+        this.playbackHasFiltered = false;
+        this.playbackModeFiltered = false;
+        this.transitionActive = false;
+        this.transitionCorrection = 0;
+        this.fallbackHoldRemaining = 1;
+        this.bufferExpandMessage.transportHops = this.primeHops;
+        this.port.postMessage(this.bufferExpandMessage);
+        return;
+      }
       const resultIndex = this.playbackSequence % this.resultSlotCount;
       const hasResult = this.resultSequences[resultIndex] === this.playbackSequence;
       this.playbackResultIndex = hasResult ? resultIndex : -1;
@@ -363,6 +414,21 @@ function workletBootstrap() {
       }
       this.playbackHasFiltered = hasResult && this.resultFiltered[resultIndex] === 1;
       if (this.enabled && !hasResult) this.underruns += 1;
+      if (this.adaptCooldownHops > 0) {
+        this.adaptCooldownHops -= 1;
+      } else if (this.primeHops < this.maxPrimeHops) {
+        this.adaptWindowHops += 1;
+        if (this.enabled && !hasResult) this.adaptMissedHops += 1;
+        if (this.adaptMissedHops >= 4) {
+          this.pendingBufferExpand = true;
+          this.adaptWindowHops = 0;
+          this.adaptMissedHops = 0;
+          this.adaptCooldownHops = 100;
+        } else if (this.adaptWindowHops >= 200) {
+          this.adaptWindowHops = 0;
+          this.adaptMissedHops = 0;
+        }
+      }
       if (this.enabled && !this.playbackHasFiltered) {
         this.fallbackHoldRemaining = this.fallbackHoldHops;
       } else if (this.fallbackHoldRemaining > 0) {
@@ -373,11 +439,10 @@ function workletBootstrap() {
         this.transitionActive = true;
         this.transitionToFiltered = targetFiltered;
         this.transitionOffset = 0;
-        if (targetFiltered) {
+        if (targetFiltered || this.playbackHasFiltered) {
           this.transitionCorrection = 0;
         } else {
-          const rawFrame = this.playbackRawIndex >= 0 ? this.rawFrames[this.playbackRawIndex] : null;
-          const rawStart = rawFrame ? rawFrame[0] : this.lastOutput;
+          const rawStart = this.readRawSample(0);
           this.transitionCorrection = this.lastOutput - rawStart;
         }
       }
@@ -387,8 +452,21 @@ function workletBootstrap() {
       }
     }
     renderPlaybackSample() {
-      const rawFrame = this.playbackRawIndex >= 0 ? this.rawFrames[this.playbackRawIndex] : null;
-      const raw = rawFrame ? rawFrame[this.playbackOffset] : this.lastOutput;
+      if (this.bufferHoldActive) {
+        const mix = this.fadeCurve[this.playbackOffset];
+        let next2 = this.bufferHoldStart * (1 - mix) + this.bufferHoldTarget * mix;
+        if (!Number.isFinite(next2)) next2 = 0;
+        else if (next2 > 1) next2 = 1;
+        else if (next2 < -1) next2 = -1;
+        this.lastOutput = next2;
+        this.playbackOffset += 1;
+        if (this.playbackOffset >= this.sourceHop) {
+          this.bufferHoldActive = false;
+          this.playbackOffset = 0;
+        }
+        return next2;
+      }
+      const raw = this.readRawSample(this.playbackOffset);
       const filteredFrame = this.playbackResultIndex >= 0 ? this.resultFrames[this.playbackResultIndex] : null;
       const filtered = filteredFrame && this.playbackHasFiltered ? filteredFrame[this.playbackOffset] : raw;
       let next = this.playbackModeFiltered && this.playbackHasFiltered ? filtered : raw;
@@ -396,6 +474,8 @@ function workletBootstrap() {
         const mix = this.fadeCurve[this.transitionOffset];
         if (this.transitionToFiltered && this.playbackHasFiltered) {
           next = raw * (1 - mix) + filtered * mix;
+        } else if (!this.transitionToFiltered && this.playbackHasFiltered) {
+          next = filtered * (1 - mix) + raw * mix;
         } else {
           next = raw + this.transitionCorrection * (1 - mix);
         }
@@ -406,6 +486,9 @@ function workletBootstrap() {
           this.transitionCorrection = 0;
         }
       }
+      if (!Number.isFinite(next)) next = 0;
+      else if (next > 1) next = 1;
+      else if (next < -1) next = -1;
       this.lastOutput = next;
       this.playbackOffset += 1;
       if (this.playbackOffset >= this.sourceHop) {
@@ -426,6 +509,7 @@ function workletBootstrap() {
       message.underruns = this.underruns;
       message.queueDepth = this.inFlight + this.queueDepth;
       message.maxQueueDepth = this.maxQueueDepth;
+      message.transportHops = this.primeHops;
       this.port.postMessage(message);
     }
     process(inputs, outputs) {
@@ -444,7 +528,6 @@ function workletBootstrap() {
         this.rawFrames[rawIndex][this.captureOffset] = sample;
         this.captureOffset += 1;
         if (this.captureOffset >= this.sourceHop) this.finishCaptureFrame();
-        // Decide at the first sample, after messages between render callbacks.
         if (this.playbackStarted && this.playbackOffset === 0) this.beginPlaybackFrame();
         const next = this.playbackStarted ? this.renderPlaybackSample() : 0;
         for (let channel = 0; channel < output.length; channel += 1) output[channel][index] = next;
@@ -457,14 +540,24 @@ function workletBootstrap() {
 }
 function workerBootstrap() {
   const workerScope = self;
+  const RESAMPLE_HALF_TAPS = 12;
+  const RESAMPLE_TAPS = RESAMPLE_HALF_TAPS * 2;
+  const OVERLOAD_COOLDOWN_FRAMES = [150, 400, 1e3];
+  const MAX_OVERLOAD_RETRIES = OVERLOAD_COOLDOWN_FRAMES.length;
   let state = null;
   let bindings = null;
   let dataPort = null;
   let requestedEnabled = true;
   let suppressionLevel = 70;
+  let appliedSuppressionLevel = 70;
   let autoBypassed = false;
+  let permanentlyBypassed = false;
   let autoBypassFrames = 0;
+  let autoBypassCooldownFrames = OVERLOAD_COOLDOWN_FRAMES[0];
+  let overloadCount = 0;
+  let stableFilteredFrames = 0;
   let recoveryWarmupFrames = 0;
+  let wasFiltering = false;
   const modelInput = new Float32Array(480);
   let consecutiveProcessedFrames = 3;
   let postFilterEnabled = true;
@@ -475,7 +568,7 @@ function workerBootstrap() {
   const rawPowers = new Float64Array(4);
   const rawPowerSequences = new Float64Array(4).fill(-1);
   const qualityClosing = 1 - Math.exp(-0.01 / 0.15);
-  const qualityOpening = 1 - Math.exp(-0.01 / 0.005);
+  const qualityOpening = 1 - Math.exp(-0.01 / 5e-3);
   let frameCount = 0;
   let frameTimeTotal = 0;
   let guardFrameCount = 0;
@@ -486,6 +579,7 @@ function workerBootstrap() {
   let lastSequence = -1;
   let errorReported = false;
   const processingHistogram = new Uint32Array(40);
+  const resamplers = /* @__PURE__ */ new Map();
   function resetOverloadGuard() {
     guardFrameCount = 0;
     rollingFrameTimeMs = 0;
@@ -493,13 +587,19 @@ function workerBootstrap() {
     sustainedHighAverageFrames = 0;
   }
   function toAttenuation(level) {
-    return -Math.max(0, Math.min(100, Number(level) || 0)) * 0.8;
+    const normalized = Math.max(0, Math.min(100, Number(level) || 0)) / 100;
+    return 18 * normalized + 18 * normalized * normalized;
   }
   function resetOutputQuality(clearReference = false) {
     quietHoldFrames = 25;
     postFilterGain = 1;
     pauseSuppressionGain = 1;
     if (clearReference) rawPowerSequences.fill(-1);
+  }
+  function resetResamplers() {
+    for (const resampler of resamplers.values()) {
+      resampler.history.fill(0);
+    }
   }
   function rememberRawPower(input, sequence) {
     let power = 0;
@@ -509,12 +609,9 @@ function workerBootstrap() {
     rawPowerSequences[slot] = sequence;
   }
   function applyOutputQuality(output, sequence) {
-    // Match the DF3 output to its input three hops earlier. Comparing it to
-    // the current microphone hop would mistake speech onsets for residuals.
     const rawSequence = sequence - 3;
     const rawSlot = rawSequence % 4;
-    if ((!postFilterEnabled && !pauseSuppressionEnabled)
-      || rawSequence < 0 || rawPowerSequences[rawSlot] !== rawSequence) {
+    if (!postFilterEnabled && !pauseSuppressionEnabled || rawSequence < 0 || rawPowerSequences[rawSlot] !== rawSequence) {
       resetOutputQuality();
       return;
     }
@@ -531,7 +628,14 @@ function workerBootstrap() {
     const suppressionDb = rawDb - outputDb;
     const quietResidual = suppressionDb >= 12 && outputDb <= -50 && peakDb <= -38;
     if (!quietResidual) {
-      // Give every potential speech onset its complete hop at unity gain.
+      const currentGain = postFilterGain * pauseSuppressionGain;
+      if (currentGain < 0.999) {
+        const rampSamples = Math.min(96, output.length);
+        for (let index = 0; index < rampSamples; index += 1) {
+          const progress = (index + 1) / rampSamples;
+          output[index] *= currentGain + (1 - currentGain) * progress;
+        }
+      }
       resetOutputQuality();
       return;
     }
@@ -539,18 +643,14 @@ function workerBootstrap() {
       quietHoldFrames -= 1;
       return;
     }
-    // This is a bounded broadband residual post-filter, not the core's
-    // spectral post-filter or a voice classifier. Never hard-mute pauses.
     const suppressedWeight = Math.max(0, Math.min(1, (suppressionDb - 12) / 12));
     const residualWeight = Math.max(0, Math.min(1, (-50 - outputDb) / 10));
     const pauseWeight = Math.max(0, Math.min(1, (-58 - outputDb) / 10));
     const postTarget = postFilterEnabled ? Math.pow(10, -suppressedWeight * residualWeight / 20) : 1;
     const pauseTarget = pauseSuppressionEnabled ? Math.pow(10, -3 * pauseWeight / 20) : 1;
     const previousGain = postFilterGain * pauseSuppressionGain;
-    postFilterGain += (postTarget - postFilterGain)
-      * (postTarget > postFilterGain ? qualityOpening : qualityClosing);
-    pauseSuppressionGain += (pauseTarget - pauseSuppressionGain)
-      * (pauseTarget > pauseSuppressionGain ? qualityOpening : qualityClosing);
+    postFilterGain += (postTarget - postFilterGain) * (postTarget > postFilterGain ? qualityOpening : qualityClosing);
+    pauseSuppressionGain += (pauseTarget - pauseSuppressionGain) * (pauseTarget > pauseSuppressionGain ? qualityOpening : qualityClosing);
     const nextGain = postFilterGain * pauseSuppressionGain;
     for (let index = 0; index < output.length; index += 1) {
       output[index] *= previousGain + (nextGain - previousGain) * (index + 1) / output.length;
@@ -561,53 +661,54 @@ function workerBootstrap() {
     const piValue = Math.PI * value;
     return Math.sin(piValue) / piValue;
   }
-  const resamplePlans = new Map();
-  function getResamplePlan(inputLength, outputLength) {
-    const key = inputLength + ':' + outputLength;
-    const existing = resamplePlans.get(key);
+  function getStreamingResampler(inLen, outLen) {
+    const key = inLen + ":" + outLen;
+    const existing = resamplers.get(key);
     if (existing) return existing;
-    const ratio = inputLength / outputLength;
-    const cutoff = Math.min(1, outputLength / inputLength);
-    const halfTaps = 16;
-    const taps = halfTaps * 2;
-    const indices = new Int32Array(outputLength * taps);
-    const weights = new Float32Array(outputLength * taps);
-    for (let outputIndex = 0; outputIndex < outputLength; outputIndex += 1) {
-      const center = (outputIndex + 0.5) * ratio - 0.5;
-      const left = Math.floor(center) - halfTaps + 1;
+    const ratio = inLen / outLen;
+    const cutoff = Math.min(1, outLen / inLen) * 0.95;
+    const starts = new Int32Array(outLen);
+    const weights = new Float32Array(outLen * RESAMPLE_TAPS);
+    const history = new Float32Array(inLen + RESAMPLE_TAPS);
+    for (let outIdx = 0; outIdx < outLen; outIdx += 1) {
+      const center = RESAMPLE_HALF_TAPS + (outIdx + 0.5) * ratio - 0.5;
+      const left = Math.max(0, Math.min(inLen, Math.floor(center) - RESAMPLE_HALF_TAPS + 1));
+      starts[outIdx] = left;
       let weightSum = 0;
-      const offset = outputIndex * taps;
-      for (let tap = 0; tap < taps; tap += 1) {
+      const offset = outIdx * RESAMPLE_TAPS;
+      for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) {
         const sourceIndex = left + tap;
-        if (sourceIndex < 0 || sourceIndex >= inputLength) continue;
         const distance = sourceIndex - center;
-        const windowWeight = 0.5 + 0.5 * Math.cos(Math.PI * distance / halfTaps);
+        const normDist = distance / RESAMPLE_HALF_TAPS;
+        const windowWeight = Math.abs(normDist) >= 1 ? 0 : 0.42 + 0.5 * Math.cos(Math.PI * normDist) + 0.08 * Math.cos(2 * Math.PI * normDist);
         const weight = cutoff * sinc(distance * cutoff) * windowWeight;
-        indices[offset + tap] = sourceIndex;
         weights[offset + tap] = weight;
         weightSum += weight;
       }
       if (weightSum) {
-        for (let tap = 0; tap < taps; tap += 1) weights[offset + tap] /= weightSum;
+        for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) weights[offset + tap] /= weightSum;
       }
     }
-    const plan = { indices, weights };
-    resamplePlans.set(key, plan);
-    return plan;
+    const resampler = { inLen, outLen, starts, weights, history };
+    resamplers.set(key, resampler);
+    return resampler;
   }
   function resampleInto(input, output) {
     if (input.length === output.length) {
       output.set(input);
       return;
     }
-    const { indices, weights } = getResamplePlan(input.length, output.length);
-    for (let outputIndex = 0; outputIndex < output.length; outputIndex += 1) {
-      const offset = outputIndex * 32;
+    const { inLen, outLen, starts, weights, history } = getStreamingResampler(input.length, output.length);
+    history.copyWithin(0, inLen, inLen + RESAMPLE_TAPS);
+    history.set(input, RESAMPLE_TAPS);
+    for (let outIdx = 0; outIdx < outLen; outIdx += 1) {
+      const start = starts[outIdx];
+      const offset = outIdx * RESAMPLE_TAPS;
       let sum = 0;
-      for (let tap = 0; tap < 32; tap += 1) {
-        sum += input[indices[offset + tap]] * weights[offset + tap];
+      for (let tap = 0; tap < RESAMPLE_TAPS; tap += 1) {
+        sum += history[start + tap] * weights[offset + tap];
       }
-      output[outputIndex] = sum;
+      output[outIdx] = sum;
     }
   }
   function processingP95() {
@@ -628,44 +729,40 @@ function workerBootstrap() {
     });
   }
   async function loadAssetBytes(url, kind) {
-    const revision = new URL(url).searchParams.get('v');
+    const revision = new URL(url).searchParams.get("v");
     const versioned = Boolean(revision && /^[a-f0-9]{64}$/.test(revision));
-    const canVerify = versioned && typeof crypto !== 'undefined' && Boolean(crypto.subtle);
+    const canVerify = versioned && typeof crypto !== "undefined" && Boolean(crypto.subtle);
     let cache = null;
-    if (canVerify && typeof caches !== 'undefined') {
+    if (canVerify && typeof caches !== "undefined") {
       try {
-        cache = await caches.open('meetbridge-deepfilternet-assets-v1');
+        cache = await caches.open("meetbridge-deepfilternet-assets-v1");
       } catch {
-        // Storage restrictions do not prevent calls.
       }
     }
-    const valid = async (bytes) => {
-      const headerValid = kind === 'wasm'
-        ? bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
-        : bytes[0] === 0x1f && bytes[1] === 0x8b;
+    const valid = async (bytes2) => {
+      const headerValid = kind === "wasm" ? bytes2[0] === 0 && bytes2[1] === 97 && bytes2[2] === 115 && bytes2[3] === 109 : bytes2[0] === 31 && bytes2[1] === 139;
       if (!headerValid || !canVerify) return headerValid;
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-      const actual = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes2));
+      const actual = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
       return actual === revision;
     };
     if (cache) {
       try {
         const cached = await cache.match(url);
         if (cached?.ok) {
-          const bytes = new Uint8Array(await cached.arrayBuffer());
-          if (await valid(bytes)) return bytes;
+          const bytes2 = new Uint8Array(await cached.arrayBuffer());
+          if (await valid(bytes2)) return bytes2;
           await cache.delete(url);
         }
       } catch {
-        // Retry through HTTP if persistent storage is unavailable.
       }
     }
-    const response = await fetch(url, { cache: 'no-cache' });
-    if (!response.ok) throw new Error('DeepFilterNet3 ' + kind + ' asset returned HTTP ' + response.status);
+    const response = await fetch(url, { cache: "no-cache" });
+    if (!response.ok) throw new Error("DeepFilterNet3 " + kind + " asset returned HTTP " + response.status);
     const persistentResponse = cache ? response.clone() : null;
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (!await valid(bytes)) {
-      throw new Error('DeepFilterNet3 ' + kind + ' asset failed binary/revision verification; deploy matching manifest and assets and check Content-Encoding');
+      throw new Error("DeepFilterNet3 " + kind + " asset failed binary/revision verification; deploy matching manifest and assets and check Content-Encoding");
     }
     if (cache && persistentResponse) {
       try {
@@ -678,10 +775,18 @@ function workerBootstrap() {
           }
         }
       } catch {
-        // Validated bytes remain usable when cache writes fail.
       }
     }
     return bytes;
+  }
+  function runCoreInference(frame) {
+    if (typeof bindings?.df_process_frame_in_place === "function") {
+      bindings.df_process_frame_in_place(state, frame);
+      return frame;
+    }
+    const processed = bindings.df_process_frame(state, frame);
+    frame.set(processed);
+    return frame;
   }
   async function initialise(config) {
     requestedEnabled = config.enabled !== false;
@@ -689,34 +794,42 @@ function workerBootstrap() {
     pauseSuppressionEnabled = config.pauseSuppression !== false;
     resetOutputQuality(true);
     resetOverloadGuard();
-    phase = 'loading-assets';
+    overloadCount = 0;
+    stableFilteredFrames = 0;
+    permanentlyBypassed = false;
+    wasFiltering = false;
+    phase = "loading-assets";
     const [loadedBindings, wasmBytes, model] = await Promise.all([
       workerScope.__meetbridgeImport(config.moduleUrl),
-      loadAssetBytes(config.wasmUrl, 'wasm'),
-      loadAssetBytes(config.modelUrl, 'model'),
+      loadAssetBytes(config.wasmUrl, "wasm"),
+      loadAssetBytes(config.modelUrl, "model")
     ]);
     bindings = loadedBindings;
     const initialiseWasm = bindings?.default || bindings?.init;
-    if (typeof initialiseWasm !== 'function') throw new Error('DeepFilterNet3 WASM init is unavailable');
-    phase = 'initializing-wasm';
+    if (typeof initialiseWasm !== "function") throw new Error("DeepFilterNet3 WASM init is unavailable");
+    phase = "initializing-wasm";
     await initialiseWasm({ module_or_path: wasmBytes });
-    phase = 'creating-state';
+    phase = "creating-state";
     const configuredLevel = Number(config.suppressionLevel);
     suppressionLevel = Number.isFinite(configuredLevel) ? Math.max(0, Math.min(100, configuredLevel)) : 70;
-    state = bindings?.df_create(model, toAttenuation(suppressionLevel));
-    if (!state) throw new Error('DeepFilterNet3 state could not initialise');
+    appliedSuppressionLevel = suppressionLevel > 0 ? suppressionLevel : 70;
+    state = bindings?.df_create(model, toAttenuation(appliedSuppressionLevel));
+    if (!state) throw new Error("DeepFilterNet3 state could not initialise");
     if (bindings.df_get_frame_length(state) !== 480) {
-      throw new Error('DeepFilterNet3 requires a 480-sample core hop');
+      throw new Error("DeepFilterNet3 requires a 480-sample core hop");
     }
-    phase = 'warming-model';
-    for (let index = 0; index < 3; index += 1) bindings.df_process_frame(state, modelInput);
+    phase = "warming-model";
+    for (let index = 0; index < 3; index += 1) {
+      modelInput.fill(0);
+      runCoreInference(modelInput);
+    }
     const sourceHop = Math.round(Number(config.sampleRate) / 100);
     if (Number.isFinite(sourceHop) && sourceHop > 0 && sourceHop !== 480) {
-      getResamplePlan(sourceHop, 480);
-      getResamplePlan(480, sourceHop);
+      getStreamingResampler(sourceHop, 480);
+      getStreamingResampler(480, sourceHop);
     }
-    phase = 'ready';
-    postMessage({ type: 'ready', modelBytes: model.byteLength });
+    phase = "ready";
+    postMessage({ type: "ready", modelBytes: model.byteLength });
   }
   function returnRawFrame(data, input) {
     dataPort?.postMessage({
@@ -739,38 +852,52 @@ function workerBootstrap() {
       }
       if (sequence !== lastSequence + 1) {
         consecutiveProcessedFrames = 0;
+        wasFiltering = false;
         resetOutputQuality(true);
+        resetResamplers();
       }
       lastSequence = sequence;
-      if (autoBypassed) {
+      if (autoBypassed && !permanentlyBypassed) {
         autoBypassFrames += 1;
-        if (autoBypassFrames >= 100) {
+        if (autoBypassFrames >= autoBypassCooldownFrames) {
           autoBypassed = false;
           autoBypassFrames = 0;
           recoveryWarmupFrames = 20;
           resetOverloadGuard();
+          resetResamplers();
           postMessage({ type: "recovering" });
         }
       }
-      const shouldProcess = requestedEnabled && suppressionLevel > 0
-        && !autoBypassed && Boolean(bindings) && Boolean(state);
-      if (!shouldProcess || !bindings || !state) {
+      const filteringRequested = requestedEnabled && suppressionLevel > 0 && !autoBypassed && !permanentlyBypassed && Boolean(bindings) && Boolean(state);
+      const finishFilteredHop = wasFiltering && !filteringRequested && !autoBypassed && !permanentlyBypassed && Boolean(bindings) && Boolean(state);
+      if (!filteringRequested && !finishFilteredHop || !bindings || !state) {
         consecutiveProcessedFrames = 0;
+        wasFiltering = false;
         resetOutputQuality(true);
+        resetResamplers();
         returnRawFrame(data, input);
         return;
       }
       phase = "processing-frame";
       const startedAt = performance.now();
-      if (input.length !== 480) resampleInto(input, modelInput);
-      const coreInput = input.length === 480 ? input : modelInput;
-      rememberRawPower(coreInput, sequence);
-      const processed = bindings.df_process_frame(state, coreInput);
-      consecutiveProcessedFrames = Math.min(4, consecutiveProcessedFrames + 1);
-      if (recoveryWarmupFrames <= 0 && consecutiveProcessedFrames > 3) applyOutputQuality(processed, sequence);
-      else resetOutputQuality();
-      if (input.length === processed.length) input.set(processed);
-      else resampleInto(processed, input);
+      if (suppressionLevel > 0 && suppressionLevel !== appliedSuppressionLevel) {
+        bindings.df_set_atten_lim(state, toAttenuation(suppressionLevel));
+        appliedSuppressionLevel = suppressionLevel;
+      }
+      if (input.length === 480) modelInput.set(input);
+      else resampleInto(input, modelInput);
+      rememberRawPower(modelInput, sequence);
+      runCoreInference(modelInput);
+      let validOutput = true;
+      for (let index = 0; index < 480; index += 1) {
+        const sample = modelInput[index];
+        if (!Number.isFinite(sample)) {
+          validOutput = false;
+          break;
+        }
+        if (sample > 1) modelInput[index] = 1;
+        else if (sample < -1) modelInput[index] = -1;
+      }
       const frameTimeMs = performance.now() - startedAt;
       frameCount += 1;
       frameTimeTotal += frameTimeMs;
@@ -779,25 +906,80 @@ function workerBootstrap() {
       guardFrameCount += 1;
       rollingFrameTimeMs = guardFrameCount === 1 ? frameTimeMs : rollingFrameTimeMs * 0.95 + frameTimeMs * 0.05;
       overDeadlineStreak = frameTimeMs > 9.5 ? overDeadlineStreak + 1 : 0;
-      sustainedHighAverageFrames = guardFrameCount > 100 && rollingFrameTimeMs > 8 ? sustainedHighAverageFrames + 1 : 0;
+      sustainedHighAverageFrames = guardFrameCount > 60 && rollingFrameTimeMs > 8 ? sustainedHighAverageFrames + 1 : 0;
       const avgFrameTimeMs = frameTimeTotal / frameCount;
-      const sustainedOverload = guardFrameCount > 100 && (overDeadlineStreak >= 8 || sustainedHighAverageFrames >= 50);
+      const sustainedOverload = guardFrameCount > 30 && (overDeadlineStreak >= 8 || guardFrameCount > 100 && sustainedHighAverageFrames >= 50);
       if (sustainedOverload) {
+        stableFilteredFrames = 0;
+        overloadCount += 1;
         autoBypassed = true;
         autoBypassFrames = 0;
         resetOutputQuality(true);
-        postMessage({
-          type: "overload",
-          avgFrameTimeMs,
-          rollingFrameTimeMs,
-          overDeadlineStreak
-        });
+        if (overloadCount > MAX_OVERLOAD_RETRIES) {
+          permanentlyBypassed = true;
+          postMessage({
+            type: "overload",
+            avgFrameTimeMs,
+            rollingFrameTimeMs,
+            overDeadlineStreak,
+            permanent: true
+          });
+        } else {
+          autoBypassCooldownFrames = OVERLOAD_COOLDOWN_FRAMES[overloadCount - 1];
+          postMessage({
+            type: "overload",
+            avgFrameTimeMs,
+            rollingFrameTimeMs,
+            overDeadlineStreak,
+            permanent: false
+          });
+        }
       }
-      let filtered = !autoBypassed && recoveryWarmupFrames <= 0 && consecutiveProcessedFrames > 3;
+      if (!validOutput) {
+        consecutiveProcessedFrames = 0;
+        wasFiltering = false;
+        resetOutputQuality(true);
+        resetResamplers();
+        phase = "ready";
+        returnRawFrame(data, input);
+        return;
+      }
+      consecutiveProcessedFrames = Math.min(4, consecutiveProcessedFrames + 1);
+      const readyFiltered = consecutiveProcessedFrames > 3 && recoveryWarmupFrames <= 0;
+      let filtered = (filteringRequested || finishFilteredHop) && readyFiltered;
+      if (sustainedOverload && wasFiltering && readyFiltered) {
+        filtered = true;
+      } else if (sustainedOverload) {
+        filtered = false;
+      }
       if (recoveryWarmupFrames > 0) {
         recoveryWarmupFrames -= 1;
         filtered = false;
         if (recoveryWarmupFrames === 0) postMessage({ type: "recovered" });
+      }
+      if (filtered && filteringRequested && !sustainedOverload) {
+        applyOutputQuality(modelInput, sequence);
+      } else {
+        resetOutputQuality();
+      }
+      if (input.length === 480) {
+        input.set(modelInput);
+      } else {
+        resampleInto(modelInput, input);
+        for (let index = 0; index < input.length; index += 1) {
+          const sample = input[index];
+          if (!Number.isFinite(sample)) input[index] = 0;
+          else if (sample > 1) input[index] = 1;
+          else if (sample < -1) input[index] = -1;
+        }
+      }
+      wasFiltering = filtered && filteringRequested && !sustainedOverload;
+      if (wasFiltering && frameTimeMs <= 8) {
+        stableFilteredFrames += 1;
+        if (stableFilteredFrames >= 3e3) {
+          overloadCount = 0;
+          stableFilteredFrames = 0;
+        }
       }
       const shouldPostStats = frameCount % 500 === 0;
       phase = "ready";
@@ -821,7 +1003,9 @@ function workerBootstrap() {
       const stack = error instanceof Error ? error.stack : void 0;
       requestedEnabled = false;
       consecutiveProcessedFrames = 0;
+      wasFiltering = false;
       resetOutputQuality(true);
+      resetResamplers();
       if (!errorReported) {
         errorReported = true;
         postMessage({ type: "error", message, phase, stack });
@@ -846,12 +1030,18 @@ function workerBootstrap() {
         resetOutputQuality(true);
         if (nextEnabled && !requestedEnabled) {
           recoveryWarmupFrames = 20;
+          autoBypassed = false;
+          permanentlyBypassed = false;
+          overloadCount = 0;
+          stableFilteredFrames = 0;
           resetOverloadGuard();
+          resetResamplers();
           errorReported = false;
         }
         requestedEnabled = nextEnabled;
         if (!nextEnabled) {
           autoBypassed = false;
+          permanentlyBypassed = false;
           recoveryWarmupFrames = 0;
         }
         return;
@@ -861,24 +1051,31 @@ function workerBootstrap() {
         if (nextLevel === suppressionLevel) return;
         resetOutputQuality(true);
         if (nextLevel > 0 && suppressionLevel === 0) {
-          // A zero attenuation limit makes the core return undelayed input.
-          // Keep it on the aligned bypass path, then flush before resuming.
           recoveryWarmupFrames = 20;
           resetOverloadGuard();
+          resetResamplers();
         }
         suppressionLevel = nextLevel;
         if (nextLevel === 0) {
-          consecutiveProcessedFrames = 0;
           autoBypassed = false;
           autoBypassFrames = 0;
           recoveryWarmupFrames = 0;
+        } else if (bindings && state) {
+          bindings.df_set_atten_lim(state, toAttenuation(nextLevel));
+          appliedSuppressionLevel = nextLevel;
         }
-        if (bindings && state) bindings.df_set_atten_lim(state, toAttenuation(nextLevel));
         return;
       }
       if (data.type === "destroy") {
         dataPort?.close();
         dataPort = null;
+        if (bindings && state) {
+          try {
+            bindings.df_free?.(state);
+          } catch {
+          }
+          state = null;
+        }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -896,12 +1093,10 @@ async function installWorkletModule(audioContext) {
   if (!pending) {
     const source = sourceFromBootstrap(workletBootstrap);
     const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
-    pending = audioContext.audioWorklet.addModule(blobUrl)
-      .catch((error) => {
-        workletModules.delete(audioContext);
-        throw error;
-      })
-      .finally(() => URL.revokeObjectURL(blobUrl));
+    pending = audioContext.audioWorklet.addModule(blobUrl).catch((error) => {
+      workletModules.delete(audioContext);
+      throw error;
+    }).finally(() => URL.revokeObjectURL(blobUrl));
     workletModules.set(audioContext, pending);
   }
   await pending;
@@ -955,7 +1150,8 @@ async function createDeepFilterRuntimeNode(audioContext, options = {}) {
     queueDepth: 0,
     maxQueueDepth: 0,
     avgFrameTimeMs: 0,
-    p95FrameTimeMs: 0
+    p95FrameTimeMs: 0,
+    transportHops: deepFilterTransportHops(latencyMode)
   };
   let lastTelemetryLogAt = 0;
   let lastLoggedLateFrames = 0;
@@ -1004,16 +1200,21 @@ async function createDeepFilterRuntimeNode(audioContext, options = {}) {
       telemetry.processedFrames = Number(data.processedFrames || 0);
       telemetry.avgFrameTimeMs = Number(data.avgFrameTimeMs || 0);
       telemetry.p95FrameTimeMs = Number(data.p95FrameTimeMs || 0);
-      // Publish once, with the worklet's current fallback counters.
       return;
     }
     if (data.type === "overload") {
-      logRuntime("warn", "OVERLOAD: sustained processing load exceeded the real-time budget; using delayed raw audio during cooldown.", {
+      const permanent = data.permanent === true;
+      logRuntime("warn", permanent ? "OVERLOAD: repeated processing overloads latched delayed raw bypass for this session; re-enable to retry." : "OVERLOAD: sustained processing load exceeded the real-time budget; using delayed raw audio during cooldown.", {
         avgFrameTimeMs: Number(data.avgFrameTimeMs || 0),
         rollingFrameTimeMs: Number(data.rollingFrameTimeMs || 0),
-        overDeadlineStreak: Number(data.overDeadlineStreak || 0)
+        overDeadlineStreak: Number(data.overDeadlineStreak || 0),
+        permanent
       });
-      emit({ type: "overload", avgFrameTimeMs: Number(data.avgFrameTimeMs || 0) });
+      emit({
+        type: "overload",
+        avgFrameTimeMs: Number(data.avgFrameTimeMs || 0),
+        permanent
+      });
       return;
     }
     if (data.type === "recovering") {
@@ -1039,18 +1240,31 @@ Worker: ${String(data.stack)}`;
       resolvePrimed = null;
       return;
     }
+    if (data.type === "latency-adapted") {
+      const nextHops = Number(data.transportHops || telemetry.transportHops || 3);
+      telemetry.transportHops = nextHops;
+      logRuntime("info", "ADAPTIVE BUFFER: expanded bounded transport buffer after repeated late frames.", {
+        transportHops: nextHops,
+        algorithmicLatencyMs: (nextHops + 3) * 10
+      });
+      emit({ type: "stats", ...telemetry });
+      return;
+    }
     if (data.type === "telemetry") {
       telemetry.lateFrames = Number(data.lateFrames || 0);
       telemetry.droppedFrames = Number(data.droppedFrames || 0);
       telemetry.underruns = Number(data.underruns || 0);
       telemetry.queueDepth = Number(data.queueDepth || 0);
       telemetry.maxQueueDepth = Number(data.maxQueueDepth || 0);
+      if (Number.isFinite(Number(data.transportHops))) {
+        telemetry.transportHops = Number(data.transportHops);
+      }
       publishTelemetry();
     }
   };
   const readyTimeout = setTimeout(() => {
-    fail(new Error('DeepFilterNet3 worker initialisation timed out after 60 seconds'));
-  }, 60000);
+    fail(new Error("DeepFilterNet3 worker initialisation timed out after 60 seconds"));
+  }, 6e4);
   worker.postMessage({
     type: "init",
     ...assets,
@@ -1063,7 +1277,7 @@ Worker: ${String(data.stack)}`;
   try {
     await ready;
   } catch (error) {
-    node.port.postMessage({ type: 'destroy' });
+    node.port.postMessage({ type: "destroy" });
     node.port.onmessage = null;
     node.port.close();
     worker.terminate();
@@ -1084,8 +1298,26 @@ Worker: ${String(data.stack)}`;
       node.port.postMessage({ type: "enabled", enabled: requestedEnabled && suppressionLevel > 0 });
       worker.postMessage({ type: "suppression-level", level: suppressionLevel });
     },
-    waitUntilPrimed() {
-      return primed;
+    waitUntilPrimed(timeoutMs = 5e3) {
+      if (!timeoutMs || timeoutMs <= 0) return primed;
+      return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          logRuntime("warn", "PRIME TIMEOUT: audio context did not start rendering in time; exposing processed track before priming completed.", {
+            timeoutMs,
+            audioContextState: audioContext.state
+          });
+          resolve();
+        }, timeoutMs);
+        void primed.then(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     },
     destroy() {
       if (destroyed) return;
@@ -1107,7 +1339,7 @@ function controlDeepFilterRuntimeNode(node) {
   return controllers.get(node) || null;
 }
 
-// src/deepgram-vad.ts
+// packages/noise-filter-web/src/deepgram-vad.ts
 var DEEPGRAM_PCM_SAMPLE_RATE = 16e3;
 var DEEPGRAM_PCM_FRAME_MS = 20;
 var PROCESSOR_NAME2 = "meetbridge-deepgram-vad-pcm";
@@ -1147,11 +1379,22 @@ function deepgramVadWorkletBootstrap() {
     resamplePhase = 0;
     resampleSum = 0;
     resampleCount = 0;
+    useAntiAlias = false;
+    lpB0 = 1;
+    lpB1 = 0;
+    lpB2 = 0;
+    lpA1 = 0;
+    lpA2 = 0;
+    lpZ1 = 0;
+    lpZ2 = 0;
     sequence = 0;
     speaking = false;
     attackFrames = 1;
     attackCount = 0;
     hangoverRemaining = 0;
+    continuousSpeakingFrames = 0;
+    speakingMinWindowFrames = 0;
+    speakingWindowMinDbfs = 0;
     noiseFloorDbfs = -70;
     openThresholdDbfs = -55;
     destroyed = false;
@@ -1170,9 +1413,23 @@ function deepgramVadWorkletBootstrap() {
       this.frameMs = Math.max(10, Math.round(Number(config?.frameMs) || 20));
       this.frameSamples = Math.max(1, Math.round(this.targetSampleRate * this.frameMs / 1e3));
       this.preRollFrames = Math.max(1, Math.round((Number(config?.preRollMs) || 160) / this.frameMs));
-      this.hangoverFrames = Math.max(1, Math.round((Number(config?.hangoverMs) || 160) / this.frameMs));
+      this.hangoverFrames = Math.max(1, Math.round((Number(config?.hangoverMs) || 300) / this.frameMs));
       this.speechMarginDb = Math.max(3, Number(config?.speechMarginDb) || 10);
       this.absoluteThresholdDbfs = Math.max(-70, Math.min(-35, Number(config?.absoluteThresholdDbfs) || -55));
+      if (this.targetSampleRate < sampleRate) {
+        const cutoffHz = Math.min(this.targetSampleRate * 0.42, sampleRate * 0.45);
+        const w0 = 2 * Math.PI * cutoffHz / sampleRate;
+        const cosW0 = Math.cos(w0);
+        const sinW0 = Math.sin(w0);
+        const alpha = sinW0 / Math.SQRT2;
+        const a0 = 1 + alpha;
+        this.lpB0 = (1 - cosW0) * 0.5 / a0;
+        this.lpB1 = (1 - cosW0) / a0;
+        this.lpB2 = this.lpB0;
+        this.lpA1 = -2 * cosW0 / a0;
+        this.lpA2 = (1 - alpha) / a0;
+        this.useAntiAlias = true;
+      }
       this.slotFrames = [];
       this.freeSlots = new Int16Array(this.slotCount);
       this.frameMessages = [];
@@ -1309,6 +1566,9 @@ function deepgramVadWorkletBootstrap() {
           this.speaking = true;
           this.attackCount = 0;
           this.hangoverRemaining = this.hangoverFrames;
+          this.continuousSpeakingFrames = 0;
+          this.speakingMinWindowFrames = 0;
+          this.speakingWindowMinDbfs = 0;
           this.port.postMessage(this.speechStartMessage);
           this.flushPreRoll();
         } else {
@@ -1316,11 +1576,25 @@ function deepgramVadWorkletBootstrap() {
         }
       } else {
         this.sendSlot(slotId, sequence, dbfs);
+        this.continuousSpeakingFrames += 1;
+        if (this.continuousSpeakingFrames > 150) {
+          this.speakingWindowMinDbfs = this.speakingMinWindowFrames === 0 ? dbfs : Math.min(this.speakingWindowMinDbfs, dbfs);
+          this.speakingMinWindowFrames += 1;
+          if (this.speakingMinWindowFrames >= 50) {
+            const floorTarget = Math.max(-100, Math.min(-40, this.speakingWindowMinDbfs));
+            if (floorTarget > this.noiseFloorDbfs) {
+              this.noiseFloorDbfs = this.noiseFloorDbfs * 0.85 + floorTarget * 0.15;
+            }
+            this.speakingMinWindowFrames = 0;
+          }
+        }
         if (dbfs >= closeThreshold) this.hangoverRemaining = this.hangoverFrames;
         else this.hangoverRemaining -= 1;
         if (this.hangoverRemaining <= 0) {
           this.speaking = false;
           this.hangoverRemaining = 0;
+          this.continuousSpeakingFrames = 0;
+          this.speakingMinWindowFrames = 0;
           this.port.postMessage(this.speechEndMessage);
         }
       }
@@ -1359,6 +1633,12 @@ function deepgramVadWorkletBootstrap() {
           for (let channel = 0; channel < input.length; channel += 1) mono += input[channel]?.[index] || 0;
           mono /= input.length;
         }
+        if (this.useAntiAlias) {
+          const filtered = this.lpB0 * mono + this.lpZ1;
+          this.lpZ1 = this.lpB1 * mono - this.lpA1 * filtered + this.lpZ2;
+          this.lpZ2 = this.lpB2 * mono - this.lpA2 * filtered;
+          mono = filtered;
+        }
         this.resampleSum += mono;
         this.resampleCount += 1;
         this.resamplePhase += this.targetSampleRate;
@@ -1382,7 +1662,7 @@ async function createDeepgramVadPcmStream(options) {
     throw new Error("Deepgram speech-gated PCM requires a live microphone track");
   }
   const preRollMs = Math.round(clampNumber(options.preRollMs, 160, 80, 400));
-  const hangoverMs = Math.round(clampNumber(options.hangoverMs, 160, 120, 400));
+  const hangoverMs = Math.round(clampNumber(options.hangoverMs, 300, 120, 800));
   const clone = options.track.clone();
   clone.enabled = true;
   const context = new AudioContext({ sampleRate: 48e3, latencyHint: "interactive" });
@@ -1531,7 +1811,7 @@ async function createDeepgramVadPcmStream(options) {
   };
 }
 
-// src/index.ts
+// packages/noise-filter-web/src/index.ts
 var recommendedAudioCaptureOptions = {
   echoCancellation: true,
   autoGainControl: true,
@@ -1588,7 +1868,7 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
     p95FrameTimeMs: 0,
     // Updated in the constructor from the selected bounded transport profile
     // plus DF3's one-hop STFT delay and two-hop model lookahead.
-    algorithmicLatencyMs: 50,
+    algorithmicLatencyMs: 60,
     droppedFrames: 0,
     underruns: 0,
     queueDepth: 0,
@@ -1656,7 +1936,7 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
       source?.disconnect();
       runtime?.disconnect();
       destination?.disconnect();
-      destination?.stream.getTracks().forEach(track => track.stop());
+      destination?.stream.getTracks().forEach((track) => track.stop());
       if (runtime) controlDeepFilterRuntimeNode(runtime)?.destroy();
     };
     try {
@@ -1667,24 +1947,34 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
         pauseSuppression: this.pauseSuppression,
         assetBaseUrl: this.assetBaseUrl,
         latencyMode: this.latencyMode,
-        onEvent: (event) => { if (current()) this.handleRuntimeEvent(event); }
+        onEvent: (event) => {
+          if (current()) this.handleRuntimeEvent(event);
+        }
       });
       if (!current()) {
         cleanup();
-        throw new Error('DeepFilterNet3 connection was cancelled');
+        throw new Error("DeepFilterNet3 connection was cancelled");
       }
       const controller = controlDeepFilterRuntimeNode(runtime);
       controller?.setEnabled(this.enabled);
       controller?.setSuppressionLevel(this.suppressionLevel);
       source = options.audioContext.createMediaStreamSource(new MediaStream([options.track]));
       destination = options.audioContext.createMediaStreamDestination();
+      try {
+        destination.channelCount = 1;
+        destination.channelCountMode = "explicit";
+      } catch {
+      }
       this.sourceNode = source;
       this.destinationNode = destination;
       this.runtimeNode = runtime;
       source.connect(runtime);
       runtime.connect(destination);
-      await controller?.waitUntilPrimed();
-      if (!current()) throw new Error('DeepFilterNet3 connection was cancelled');
+      if (options.audioContext.state === "suspended") {
+        await options.audioContext.resume().catch(() => void 0);
+      }
+      await controller?.waitUntilPrimed(5e3);
+      if (!current()) throw new Error("DeepFilterNet3 connection was cancelled");
       this.processedTrack = destination.stream.getAudioTracks()[0];
       console.info("[MeetBridge DeepFilterNet3] TRACK ATTACHED: processed microphone track is ready for LiveKit publication.", {
         sourceTrackId: options.track.id,
@@ -1697,7 +1987,7 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
       const normalized = error instanceof Error ? error : new Error(String(error));
       if (current()) {
         await this.disconnectGraph();
-        this.dispatchEvent(new CustomEvent('error', { detail: normalized }));
+        this.dispatchEvent(new CustomEvent("error", { detail: normalized }));
       }
       throw normalized;
     }
@@ -1709,7 +1999,12 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
     }
     if (event.type === "overload") {
       this.stats.avgFrameTimeMs = event.avgFrameTimeMs;
-      this.dispatchEvent(new CustomEvent("overload", { detail: this.getStats() }));
+      this.dispatchEvent(new CustomEvent("overload", {
+        detail: {
+          ...this.getStats(),
+          ...event.permanent ? { permanent: true } : {}
+        }
+      }));
       return;
     }
     if (event.type === "stats") {
@@ -1721,6 +2016,9 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
       this.stats.underruns = event.underruns;
       this.stats.queueDepth = event.queueDepth;
       this.stats.maxQueueDepth = event.maxQueueDepth;
+      if (typeof event.transportHops === "number" && Number.isFinite(event.transportHops)) {
+        this.stats.algorithmicLatencyMs = (event.transportHops + 3) * 10;
+      }
       return;
     }
     this.dispatchEvent(new CustomEvent("error", { detail: event.error }));
@@ -1731,7 +2029,7 @@ var DeepFilterProcessor = class _DeepFilterProcessor extends EventTarget {
     this.sourceNode?.disconnect();
     runtime?.disconnect();
     this.destinationNode?.disconnect();
-    this.destinationNode?.stream.getTracks().forEach(track => track.stop());
+    this.destinationNode?.stream.getTracks().forEach((track) => track.stop());
     if (runtime) controlDeepFilterRuntimeNode(runtime)?.destroy();
     this.sourceNode = null;
     this.runtimeNode = null;
