@@ -12,6 +12,8 @@ permissions:
   contents: read
   packages: write
 
+concurrency: publish-noise-filter-packages
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -26,11 +28,21 @@ jobs:
           scope: '@raketalabs'
       - name: Verify committed artifacts
         run: node scripts/verify-prebuilt-artifacts.mjs
-      - name: Publish Web and Electron package
-        run: npm publish ./packages/noise-filter-web --access restricted --tag "${{ inputs.npm_tag }}"
+      - name: Publish missing package versions
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish React Native package
-        run: npm publish ./packages/noise-filter-react-native --access restricted --tag "${{ inputs.npm_tag }}"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_TAG: ${{ inputs.npm_tag }}
+        shell: bash
+        run: |
+          for dir in ./packages/noise-filter-web ./packages/noise-filter-react-native; do
+            spec=$(jq -r '.name + "@" + .version' "$dir/package.json")
+            if metadata=$(npm view "$spec" version --json); then
+              echo "Already published: $spec"
+              continue
+            fi
+            if ! jq -e '.error.code == "E404"' <<< "$metadata" > /dev/null; then
+              echo "Could not look up $spec in GitHub Packages" >&2
+              exit 1
+            fi
+            npm publish "$dir" --access restricted --tag "$NPM_TAG"
+          done
